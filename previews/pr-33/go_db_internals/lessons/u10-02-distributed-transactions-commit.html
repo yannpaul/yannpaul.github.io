@@ -1,0 +1,357 @@
+<!-- Mirrored to yannpaul.github.io/learning/go_db_internals/ by .github/workflows/publish-lessons.yml on every push to main. This file is the source of truth — edit here, not in the destination repo. -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unit 10 · Lesson 2 · Distributed Transactions: Two-Phase Commit and Paxos</title>
+<link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+<main>
+  <p class="eyebrow">Database Internals in Go · Unit 10 · Lesson 2</p>
+  <h1>Distributed Transactions: Two-Phase Commit and Paxos</h1>
+  <p class="subtitle">Coordinate a transaction that spans several nodes, trace two-phase commit through success, a no vote and a crashed participant, say what each node must log and do after a crash, and explain why Paxos keeps going with a majority where two-phase commit blocks.</p>
+
+  <p class="lede">Lesson 1 split the data across nodes and tried to keep each transaction on one of them. Some transactions still touch several nodes, and atomicity then means that every node commits the transaction or none does. On one node, Project 4 orders commits with a single mutex and a single counter, and Unit 9's log decides after a crash what was committed. Neither reaches across machines that can crash and lose messages. This lesson covers how a distributed DBMS coordinates such transactions and the two protocols the course studies for committing them: two-phase commit and Paxos.</p>
+
+  <div class="repeat-banner">Warm-up: retrieval from earlier lessons</div>
+
+  <div class="quiz" data-answer="b">
+    <p class="quiz-question">Unit 7, Lesson 2: in a waits-for graph, what does an edge from Ti to Tj mean, and what does the DBMS do when the graph has a cycle?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="That describes a dependency graph's edge, which is about serial order. A waits-for edge means &quot;is blocked by, right now&quot;.">Ti must come before Tj in any equivalent serial order; the DBMS reorders the two.</li>
+      <li data-option="b" data-explain="Lecture #18, slides 28–30. A cycle is a deadlock, and rolling back a victim breaks it. This lesson draws the same graph across two nodes.">Ti is waiting for Tj to release a lock; the DBMS picks a victim and rolls it back.</li>
+      <li data-option="c" data-explain="The edge points from the waiter to the holder, and detection breaks a cycle by rolling back a victim rather than waiting.">Tj is waiting for Ti to release a lock; the DBMS waits until one of them times out.</li>
+      <li data-option="d" data-explain="Latches are not part of the waits-for graph. It tracks transactions waiting for locks.">Ti holds a latch that Tj needs; the DBMS restarts Tj's thread.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="quiz-question">Unit 9, Lesson 3: under ARIES, when may the DBMS tell the application that a transaction committed, and when that it aborted?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="Under NO-FORCE the pages don't have to reach disk at commit at all, and CLRs aren't waited for either.">Committed once its pages are on disk; aborted once its CLRs are on disk.</li>
+      <li data-option="b" data-explain="TXN-END only says the DBMS can forget the transaction, and it isn't flushed right away. A commit counts once the COMMIT record is on disk.">Committed once its TXN-END record is written; aborted once its TXN-END record is written.</li>
+      <li data-option="c" data-explain="Checkpoints bound recovery time. They don't decide when the application hears about a transaction.">For both outcomes, only after the next checkpoint completes.</li>
+      <li data-option="d" data-explain="Lecture #22, slides 14 and 18. Two-phase commit, below, adds a durable state that comes before the COMMIT record: prepared.">Committed once its COMMIT record is flushed; aborted before its CLRs are flushed.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="quiz-question">Unit 8, Lesson 4: in Project 4, what stops two <code>Commit</code> calls from stamping their write sets at the same time?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="Commit takes commitMu first, so commits are serial. That works because every committing goroutine shares one process's memory, which is what this lesson takes away.">The transaction manager's <code>commitMu</code>, which lets one transaction commit at a time.</li>
+      <li data-option="b" data-explain="The watermark tells garbage collection which versions no reader can see. It doesn't block commits.">The watermark, which blocks commits while older readers are still running.</li>
+      <li data-option="c" data-explain="Page latches are short and per page. Nothing holds one from a transaction's first write until its commit.">Each tuple's page write latch, held from the transaction's first write until it commits.</li>
+      <li data-option="d" data-explain="Project 4 uses MVCC with timestamps, not two-phase locking, and its lock manager is switched off.">Two-phase locks on every tuple in the write set, released after the commit.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <h2>Transactions that span nodes</h2>
+
+  <p>A <strong>single-node transaction</strong> accesses data on one partition only, so the DBMS may not need to check the behaviour of concurrent transactions running on other nodes. A <strong>distributed transaction</strong> accesses data at one or more partitions, and that requires expensive coordination (Lecture #23, slide 37). Lesson 1's partitioning goal, maximizing single-node transactions, is about avoiding this cost.</p>
+
+  <p>If the DBMS supports multi-operation and distributed transactions, something has to coordinate their execution. Slide 38 names two approaches: a <strong>centralized</strong> coordinator acts as a global "traffic cop", or the nodes organize themselves in a <strong>decentralized</strong> way. Most distributed DBMSs use a hybrid: they periodically elect some node to be a temporary coordinator.</p>
+
+  <p>In the centralized version (slide 39), the application sends a lock request to the coordinator, which keeps a lock table for all the partitions, and gets an acknowledgement. It then sends its queries to the partitions. When it is done, it sends a commit request to the coordinator, which communicates with the partitions involved to decide whether the transaction may commit.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L23-centralized-coordinator-p93.png" alt="An application server exchanges a Commit Request and an Acknowledgement with a red Coordinator box. Beside the coordinator, a lock table lists P1, P2, P3 and P4, with padlocks on P1, P3 and P4. Dotted arrows labelled Safe to commit? run from the coordinator to partitions P1, P3 and P4, which are outlined in red; P2 is not. Vendor logos, including BEA and Transarc, run along the bottom." loading="lazy">
+    <figcaption>The coordinator holds the locks (here on P1, P3 and P4), and on the commit request it asks exactly those partitions whether it is safe to commit (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=93">Lecture #23, slide 39</a>).</figcaption>
+  </figure>
+
+  <p>A centralized coordinator can also be <strong>middleware</strong> (slide 40; notes): the application sends its query requests to the middleware, which holds the partition map and the locks, routes each query to the right partition, and asks the partitions "Safe to commit?" at the end.</p>
+
+  <p>In the decentralized version (slide 41), the application sends its begin request to one partition, which becomes the transaction's <strong>leader node</strong>. Queries go to the partitions, and the commit request goes to the leader. The notes: the leader sends results back to the client and is in charge of communicating with the other partitions and ensuring correct commit behaviour.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L23-decentralized-coordinator-p104.png" alt="An application server sends a Commit Request to partition P1, which is labelled Leader Node with a crown. Dotted arrows labelled Safe to commit? go from P1 to P3 and P4. P1, P3 and P4 are outlined in red; P2 is not." loading="lazy">
+    <figcaption>The partition that received the begin request, P1, leads the transaction. On the commit request, P1 itself asks P3 and P4 whether it is safe to commit (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=104">Lecture #23, slide 41</a>).</figcaption>
+  </figure>
+
+  <p>Both versions end at the same question, "Safe to commit?", sent to every partition the transaction touched. How that question is asked and answered is the atomic commit protocol, later in this lesson.</p>
+
+  <h2>Concurrency control across nodes</h2>
+
+  <p>Many single-node concurrency control protocols can be adapted to run across nodes, but slide 45 lists what makes it harder: replication, network communication overhead, node failures (permanent and ephemeral), and <strong>clock skew</strong>, the clocks of different machines disagreeing. Slide 46 runs Unit 7's two-phase locking across two nodes. Node 1 holds A = 1 and Node 2 holds B = 8. One application's transaction T1 sets A = 2 and then B = 9; another's, T2, sets B = 7 and then A = 0.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L23-distributed-2pl-deadlock-p114.png" alt="Two application servers, red on the left and blue on the right. The red one's Set statements go to Node 1, which holds A=2 under a red padlock; the blue one's go to Node 2, which holds B=7 under a blue padlock. A dotted arc joins the two nodes across a red NETWORK arrow marked with a skull. Above, a grey box titled Waits-For Graph shows T1 and T2 with an arrow from T1 to T2 and another from T2 to T1, partly covering the Set statements." loading="lazy">
+    <figcaption>T1 (red) holds the lock on A at Node 1 and wants B; T2 (blue) holds the lock on B at Node 2 and wants A. The cycle T1 → T2 → T1 is drawn above the nodes, in a graph neither node has (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=114">Lecture #23, slide 46</a>).</figcaption>
+  </figure>
+
+  <p>Each node sees only its own part of this. Node 1 knows that T2 is waiting for T1's lock on A: one edge, T2 → T1. Node 2 knows that T1 is waiting for T2's lock on B: one edge, T1 → T2. Neither local graph has a cycle, so a detector like Unit 7's, run on each node separately, finds nothing. The deadlock exists only in the union of the two graphs. BusTub's dormant <code>LockManager</code> keeps exactly such a single-node graph (<code>waits_for_</code>, with <code>AddEdge</code>, <code>HasCycle</code> and a <code>RunCycleDetection</code> thread, all switched off by <code>DISABLE_LOCK_MANAGER</code>); on slide 46 each node's copy would hold one edge. The lecture stops at the problem: it doesn't present a distributed detection method.</p>
+
+  <p class="lecture-clip"><a href="https://www.youtube.com/watch?v=IFLQBWY6dlE&amp;t=4484s">#23 Distributed Databases Pt. 1, "Distributed control" (1:14:44)</a>, <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=86">slides 37–46</a>: single-node and distributed transactions, the centralized, middleware and decentralized coordinators, and the distributed deadlock.</p>
+
+  <h2>Atomic commit protocols</h2>
+
+  <p>Lecture #24 restates the goal: multiple physical nodes should appear as a single logical DBMS, so all the nodes have to agree to commit a transaction, and then it has to actually commit if the DBMS decides it should (slide 7). The slide asks what happens if a node fails, if messages show up late, or if the system doesn't wait for every node to agree.</p>
+
+  <p>Slide 8 fixes an assumption for the whole lecture: every node is well-behaved and under the same administrative domain, so a node told to commit a transaction will commit it, barring a failure. If you can't trust the other nodes, you need a <strong>Byzantine fault tolerant</strong> protocol, which is what blockchains use, and the slide adds that blockchains are not good for high-throughput workloads.</p>
+
+  <p>An <strong>atomic commit protocol</strong> coordinates the commit order of transactions across nodes (slide 9). The slide models the commit order as a state machine, and it doesn't matter whether the database's contents are replicated or partitioned. The notes add that when a multi-node transaction finishes, the DBMS asks all the nodes involved whether it is safe to commit, and depending on the protocol, either a majority or all of them are needed. The slide's list runs from two-phase commit (1970s) through three-phase commit (1983), Viewstamped Replication (1988), Paxos (1989) and ZAB (2008?) to Raft (2013). The course studies two-phase commit and Paxos.</p>
+
+  <p>Slide 10 describes them all in one vocabulary, credited to Jim Gray and Leslie Lamport. <strong>Resource managers</strong> (RMs) execute on different nodes and coordinate to decide each transaction's fate. The protocol must provide two properties:</p>
+  <ul>
+    <li><strong>Stability</strong>: once the fate is decided, it cannot be changed.</li>
+    <li><strong>Consistency</strong>: all RMs end in the same state.</li>
+  </ul>
+  <p>It assumes <strong>liveness</strong>: there is some way of progressing forward, because enough nodes are alive and connected for the duration of the protocol. The notes list liveness as a third guarantee, but the slide's split is the useful one here: the two protocols below differ in what happens when enough nodes are <em>not</em> alive.</p>
+
+  <h2>Two-phase commit</h2>
+
+  <p>In <strong>two-phase commit</strong> (2PC), the application sends its commit request to one node, the <strong>coordinator</strong> (slide 11). The other nodes that the transaction touched are the <strong>participants</strong>. Don't confuse 2PC with Unit 7's two-phase locking (2PL); slide 46 above was distributed 2PL.</p>
+  <ol>
+    <li>Phase 1, Prepare: the coordinator sends Prepare to every participant, asking whether the transaction is allowed to commit. A participant that verifies the transaction is valid answers OK.</li>
+    <li>Phase 2, Commit: if every participant answered OK, the coordinator sends Commit to all of them, and each answers OK.</li>
+    <li>Only then does the coordinator tell the application "Success!".</li>
+  </ol>
+
+  <figure class="slide">
+    <img src="../assets/slides/L24-2pc-prepare-votes-p14.png" alt="An application server sends a Commit Request down to Node 1, labelled Coordinator. Red arrows labelled Phase1: Prepare go from Node 1 to Nodes 2, 3 and 4, each labelled Participant, and blue arrows labelled OK come back from all three." loading="lazy">
+    <figcaption>Phase 1: the coordinator, Node 1, sends Prepare to all three participants, and all three vote OK. Phase 2 starts only after the last OK arrives (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=14">Lecture #24, slide 11</a>).</figcaption>
+  </figure>
+
+  <p>Count the messages between the coordinator and the participants: each participant gets a Prepare and a Commit and sends two OKs, so a successful commit with three participants takes 12 messages, plus the application's request and the reply. The notes sum it up: "Either everyone commits or no one does." They add that the coordinator can also be a participant.</p>
+
+  <p>Two things can stop the commit in phase 1:</p>
+  <ul>
+    <li>A participant votes no (slide 12). Node 3 answers ABORT, and Node 4 answers OK. One ABORT is enough: the coordinator tells the application "Aborted" and sends Phase2: Abort to all three participants, which each answer OK.</li>
+    <li>A participant doesn't answer (slide 13). Node 3 dies after Prepare reaches it, and Nodes 2 and 4 answer OK.</li>
+  </ul>
+
+  <figure class="slide">
+    <img src="../assets/slides/L24-2pc-participant-crash-p25.png" alt="The same layout. Prepare arrows go from Node 1 to Nodes 2, 3 and 4. Nodes 2 and 4 send OK back; Node 3 is covered by a skull and crossbones and sends nothing. A red hourglass stands next to the coordinator, Node 1." loading="lazy">
+    <figcaption>Node 3 is dead, and the coordinator waits (the hourglass). When the timeout expires, it treats the missing vote as an abort and sends Phase2: Abort to all three participants, the dead one included (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=25">Lecture #24, slide 13</a>).</figcaption>
+  </figure>
+
+  <p>Slide 15 gives the rule: if a participant crashes, the coordinator assumes that it responded with an abort, as long as it hasn't sent an acknowledgement yet, and nodes use a timeout to decide that a participant is dead. So 2PC commits only if every participant answers OK; unlike Paxos, later in this lesson, it can't settle for a majority.</p>
+
+  <h2>The log behind 2PC</h2>
+
+  <p>A node that crashes in the middle of 2PC has to know afterwards where it was. Slide 14: each node records the inbound and outbound messages and the outcome of each phase in a log on non-volatile storage. On recovery, it examines the log for 2PC messages:</p>
+  <ul>
+    <li>If the local transaction is in the prepared state, contact the coordinator.</li>
+    <li>If the local transaction is not prepared, abort it.</li>
+    <li>If the local transaction was committing and this node is the coordinator, send the COMMIT message to the nodes.</li>
+  </ul>
+
+  <p>A participant is in the <strong>prepared state</strong> once it has voted OK in phase 1. This is Unit 9's log with one more state in it. On a single node, a transaction is committed when its COMMIT record reaches stable storage, and after a crash, recovery undoes every transaction that has no COMMIT record. A prepared participant can't be handled either way. Its OK promised the coordinator that it can commit, and only the coordinator knows whether every other participant voted OK too. So recovery treats prepared transactions as a third case: they are neither redone as committed nor undone as losers until the coordinator answers. A transaction that never reached the prepared state is easy, because the coordinator can't have decided to commit without this node's vote, so aborting it is safe.</p>
+
+  <div class="idiom">
+    <span class="idiom-label">BusTub's log</span>
+    <p>BusTub's dormant log format couldn't express this protocol. Its <code>LogRecordType</code> in <code>src/include/recovery/log_record.h</code> has <code>BEGIN</code>, <code>COMMIT</code> and <code>ABORT</code>, and no record for a prepare vote or a coordinator's decision. As Unit 9 showed, the whole logging path is a stub, and the Go port leaves the log manager out. None of this is part of a project.</p>
+  </div>
+
+  <h2>When the coordinator fails</h2>
+
+  <p>Slide 15 covers the other failure. If the coordinator crashes, the participants must decide what to do after a timeout, and this only applies if each participant knows all the other participants. The system is not available during this time. Slide 23 states the consequence: 2PC blocks if the coordinator fails after the prepare message is sent, until the coordinator recovers. A <strong>blocking</strong> protocol is one where nodes can be stuck waiting for a failed node before they can take the next step.</p>
+
+  <p>Why can't a prepared participant that loses contact simply abort? Suppose every participant voted OK, the coordinator logged its decision to commit, sent Commit to Node 2, and crashed before sending it to Nodes 3 and 4. Node 2 has committed. If Node 3 aborts on its own after its timeout, the RMs end in different states, which breaks the consistency property. Node 3 doesn't know whether this happened, so it has to wait for the coordinator, as slide 14 says. Slide 15's escape hatch is for participants that know all the others: the notes say the nodes can communicate with each other to see whether they can commit without the coordinator's explicit permission. Node 3 could ask Node 2, learn that it committed, and commit too. When the coordinator comes back, its log shows the transaction committing, and slide 14's third rule has it send COMMIT again.</p>
+
+  <h2>Two optimizations</h2>
+
+  <p>Slide 16 lists two ways to cut 2PC's latency:</p>
+  <ul>
+    <li><strong>Early prepare voting</strong> (rare): if the DBMS sends a query to a remote node that it knows will be the last one to execute in this transaction, that node returns its vote for the prepare phase together with the query result.</li>
+    <li><strong>Early acknowledgement after prepare</strong> (common): if all nodes vote to commit, the coordinator can tell the client that the transaction succeeded before the commit phase finishes.</li>
+  </ul>
+
+  <figure class="slide">
+    <img src="../assets/slides/L24-2pc-early-ack-p35.png" alt="Node 1, the coordinator, sends Success! up to the application server. Red arrows labelled Phase2: Commit go from Node 1 to Nodes 2, 3 and 4, and blue arrows labelled OK come back from all three." loading="lazy">
+    <figcaption>Early acknowledgement: all three participants voted OK, so the application already has Success! while Phase2: Commit and its OKs are still in flight (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=35">Lecture #24, slide 17</a>).</figcaption>
+  </figure>
+
+  <p>Phase 2 still runs in full, so the message count stays at 12; the client simply hears the outcome after 6 of them. It is safe because every participant is prepared and has logged it, so each can still commit after a crash, and once the coordinator has decided, stability means the outcome can't change.</p>
+
+  <p class="lecture-clip"><a href="https://www.youtube.com/watch?v=pQh5fka3FC0&amp;t=445s">#24 Distributed Databases Pt. 2, "Atomic commit protocols" (7:25)</a>, <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=7">slides 7–17</a>: the problem and the well-behaved-nodes assumption, resource managers and their properties, then 2PC's success and abort cases, its log, its failures and its two optimizations.</p>
+
+  <h2>Paxos</h2>
+
+  <p><strong>Paxos</strong> is a <strong>consensus protocol</strong>: a coordinator proposes an outcome, such as commit or abort, and the participants vote on whether that outcome should succeed (slide 19). It doesn't block if a majority of the participants are available, and it has provably minimal message delays in the best case. In Paxos the coordinator is the <strong>proposer</strong> and the participants are <strong>acceptors</strong> (notes).</p>
+
+  <p>The notes give the acceptor's rule. An acceptor answers a Propose with Agree if it hasn't already sent an Agree on a higher logical timestamp; otherwise it answers Reject. Once a majority of the acceptors have agreed, the proposer sends Commit. It must then wait for Accept from a majority before it tells the client that the transaction committed.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L24-paxos-majority-p45.png" alt="Node 1, labelled Proposer, receives a Commit Request from an application server. Red arrows labelled Propose and Commit go from Node 1 to Nodes 2, 3 and 4, each labelled Acceptor. Node 3 is covered by a skull and crossbones. Blue arrows labelled Agree and Accept come back from Nodes 2 and 4." loading="lazy">
+    <figcaption>Node 3 is dead, but Nodes 2 and 4 are a majority of the three acceptors, so their Agree and Accept messages are enough. The slide ends with Success! sent to the application while Node 3 is still down (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=45">Lecture #24, slide 20</a>).</figcaption>
+  </figure>
+
+  <p>Compare slide 13: with the same dead Node 3, 2PC aborted. A majority is enough because any two majorities of the same group share at least one node. Two proposals can't both collect a majority without some acceptor seeing both, and that acceptor's rule turns down the lower-numbered one.</p>
+
+  <p>The same rule decides what happens when two proposers compete (slide 21). Proposer A sends Propose(n), and the acceptors agree. Before A's Commit(n) arrives, proposer B sends Propose(n+1), and the acceptors agree to that as well.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L24-paxos-dueling-proposers-p55.png" alt="A time diagram with a downward TIME arrow. Columns: a proposer on the left, three acceptors in the middle, a second proposer on the right. In order: Propose(n) from the left proposer, Agree(n) back to it, Propose(n+1) from the right proposer, Commit(n) from the left, Reject(n,n+1) back to the left, Agree(n+1) to the right, Commit(n+1) from the right, and Accept(n+1) back to the right." loading="lazy">
+    <figcaption>The acceptors have agreed to n + 1, so A's Commit(n) is answered Reject(n,n+1). B's Commit(n+1) is accepted (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=55">Lecture #24, slide 21</a>).</figcaption>
+  </figure>
+
+  <p>If A immediately retries with a higher number, it can knock out B's proposal in turn, and the two can keep doing this. The notes' remedy is exponential backoff: wait a growing amount of time before proposing again after a failed proposal, to avoid dueling proposers.</p>
+
+  <p><strong>Multi-Paxos</strong> (slide 22) normally has a single proposer. If the system elects a single leader that oversees proposing changes for some period, the leader can skip the Propose phase. The system periodically renews the leader, which is called a <strong>lease</strong>, with another Paxos round, and falls back to full Paxos whenever there is a failure. Nodes must exchange log entries during leader election to make sure that everyone is up to date.</p>
+
+  <p>Slide 23 compares the protocols:</p>
+  <table>
+    <tr><th>Protocol</th><th>Behaviour under failures (slide 23)</th></tr>
+    <tr><td>Two-phase commit</td><td>Blocks if the coordinator fails after the prepare message is sent, until the coordinator recovers.</td></tr>
+    <tr><td>Paxos</td><td>Non-blocking if a majority of participants are alive, provided there is a sufficiently long period without further failures.</td></tr>
+    <tr><td><strong>Raft</strong></td><td>Similar to Paxos but with fewer node types. Only nodes with the most up-to-date log can become leaders.</td></tr>
+  </table>
+
+  <p>The notes connect the two protocols with a formula: Paxos uses 2F + 1 nodes and makes progress as long as at least F + 1 of them work properly, and 2PC is the degenerate case F = 0. One node, the coordinator, has to work, and no failure is tolerated. With five nodes, F = 2, so Paxos survives two failures. The notes also say that Paxos, along with Raft, is more prevalent in modern systems than 2PC, but if the nodes are in the same data center, don't fail often and are not malicious, 2PC is often preferred, because it usually needs fewer round trips.</p>
+
+  <p class="lecture-clip"><a href="https://www.youtube.com/watch?v=pQh5fka3FC0&amp;t=1898s">#24 Distributed Databases Pt. 2, "Paxos and consensus" (31:38)</a>, <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=38">slides 19–23</a>: proposers and acceptors, the example with a dead acceptor, dueling proposers, Multi-Paxos and Raft, and the comparison with 2PC.</p>
+
+  <h2>What this means for Project 4's commit</h2>
+
+  <p>Your Project 4 <code>Commit</code> takes <code>commitMu</code> (BusTub's header: "Only one txn is allowed to commit at a time") and takes its commit timestamp from <code>lastCommitTs</code>. For a serializable transaction, <code>verifyTxn</code> can turn the commit into an abort, so the transaction manager decides the transaction's fate alone. That works because every goroutine that commits shares one process's memory. Shared-nothing nodes communicate only over the network (Lecture #23, slide 11), so a mutex in one process can't order commits on another, and slide 45's clock skew means one global counter isn't free either. Ordering commits across nodes is exactly what slide 9 calls an atomic commit protocol, and each of its participants needs a durable prepared state in a log, which BusTub's log format doesn't have.</p>
+
+  <h2>Work it out</h2>
+
+  <p>Decide each one and say why before opening the result. The last item is a homework question.</p>
+
+  <ul class="todo">
+    <li class="todo-item" data-todo-id="u10l2-msg-count">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u10l2-msg-count-cb">
+        <label for="u10l2-msg-count-cb">A transaction touches four participants. Count the messages between the coordinator and the participants when 2PC commits without failures, say after which message the client hears "Success!" with and without early acknowledgement, and count the messages when one participant dies after receiving Prepare.</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p>How many messages does each participant exchange with the coordinator in each phase?</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The method</summary>
+          <div class="reveal-body"><p>Each phase is one request and one OK per participant. Early acknowledgement replies after phase 1. For the crash, follow slide 13: the dead node sends no OK in either phase, but the coordinator still sends it the Abort.</p></div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>The result</summary>
+          <div class="reveal-body"><p><strong>16 messages; the client hears after message 16, or after message 8 with early acknowledgement; 14 with a dead participant</strong> (4 Prepare, 3 OK, 4 Abort, 3 OK). Slide 11's three participants give 12, 6 and 10 the same way.</p></div>
+        </details>
+      </div>
+    </li>
+    <li class="todo-item" data-todo-id="u10l2-coord-crash">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u10l2-coord-crash-cb">
+        <label for="u10l2-coord-crash-cb">All three participants voted OK. The coordinator sends Commit to Node 2 and crashes before sending it to Nodes 3 and 4. Node 3 times out. What must Node 3 not do, what does slide 14 tell it to do, and how does the transaction finally end?</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p>What state is Node 3 in, and what does it know about Node 2?</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The method</summary>
+          <div class="reveal-body"><p>Check the consistency property from slide 10 against an abort by Node 3. Then apply slide 14's rule for a prepared transaction, slide 15's condition on deciding after a timeout, and slide 14's rule for a coordinator that recovers with a committing transaction.</p></div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>The result</summary>
+          <div class="reveal-body"><p><strong>It must not abort on its own.</strong> Node 2 has already committed, so an abort would leave the RMs in different states. Node 3 is prepared, so it contacts the coordinator and waits; the transaction is blocked (slide 23). If the participants know each other (slide 15), Node 3 can learn from Node 2 that it committed and commit too. Otherwise the recovered coordinator finds the transaction committing in its log and sends COMMIT to the nodes, and everyone commits.</p></div>
+        </details>
+      </div>
+    </li>
+    <li class="todo-item" data-todo-id="u10l2-hw6-q3c">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u10l2-hw6-q3c-cb">
+        <label for="u10l2-hw6-q3c-cb">HW6 Q3(c), true or false: "A DBMS can use either the PAXOS or Two-Phase Commit protocols to support strong consistency for distributed transactions (i.e., transactions that modify data on multiple nodes)."</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p>When nothing fails, does either protocol let the nodes end in different states? Where do the two protocols actually differ?</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The method</summary>
+          <div class="reveal-body"><p>Check slide 9's list of atomic commit protocols, the notes' "Either everyone commits or no one does", slide 23's comparison, and the notes' 2F + 1 formula.</p></div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>The result</summary>
+          <div class="reveal-body"><p><strong>True.</strong> The official solution: "2PC is a degenerate case of Paxos, which is a consensus protocol for distributed transactions." Both are atomic commit protocols that leave every node in the same state. They differ in availability, not correctness: 2PC (F = 0) blocks while its coordinator is down, and Paxos keeps going with a majority. Lecture #24's conclusion (slide 41) names 2PC, Paxos and Raft as the most common protocols to ensure correctness in a distributed DBMS.</p></div>
+        </details>
+      </div>
+    </li>
+  </ul>
+
+  <div class="callout"><!-- homework-box -->
+    <p class="callout-label">The homework behind these questions</p>
+    <p>The questions marked HW6 come from CMU's Homework #6: <a href="https://15445.courses.cs.cmu.edu/fall2025/files/hw6-clean.pdf#page=6">Question 3</a>, with the original figures. Work each one out on paper first, then click the option you got. The quiz tells you at once whether it matches CMU's official answer, and explains why. To compare your working step by step, open the official solutions for <a href="https://15445.courses.cs.cmu.edu/fall2025/files/hw6-sols.pdf#page=8">Question 3</a>.</p>
+  </div>
+
+  <h2>Check your understanding</h2>
+
+  <div class="quiz" data-answer="c">
+    <p class="quiz-question">On Lecture #23's slide 46, T1 locks A on Node 1 and then wants B on Node 2, while T2 locks B on Node 2 and then wants A on Node 1. What does each node's local waits-for graph show?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="Neither node holds both edges, so neither can see the cycle.">Each node sees the full cycle and aborts its own transaction.</li>
+      <li data-option="b" data-explain="Each node does have an edge: the one for the lock it manages.">Neither node has any waits-for edge.</li>
+      <li data-option="c" data-explain="Node 1 sees only T2 waiting for T1's lock on A; Node 2 sees only T1 waiting for T2's lock on B. Slide 46 draws the combined graph, which has the cycle.">Each local graph has one edge and no cycle; the cycle appears only when the two are combined.</li>
+      <li data-option="d" data-explain="Node 1 holds only one of the two edges, T2 → T1.">Node 1 sees the cycle, and Node 2 doesn't.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="quiz-question">In phase 1 of 2PC, one participant answers ABORT and the others answer OK. What happens?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="Slide 12: &quot;Aborted&quot; goes to the application and Phase2: Abort to every participant, and each answers OK. The notes: if anyone sends an Abort, the coordinator sends an Abort to the client.">The coordinator tells the client it aborted and sends Abort to every participant, which each answer OK.</li>
+      <li data-option="b" data-explain="Majorities belong to Paxos. 2PC commits only if every participant answers OK.">The coordinator commits the transaction, because most participants voted OK.</li>
+      <li data-option="c" data-explain="That would break &quot;Either everyone commits or no one does&quot;.">The participants that voted OK commit, and the one that voted ABORT rolls back.</li>
+      <li data-option="d" data-explain="The slides show no retry: one ABORT vote decides the outcome.">The coordinator repeats the prepare phase until every participant answers OK.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="quiz-question">The coordinator crashes after sending Prepare, and a participant that voted OK also crashes. When the participant recovers and finds the transaction in the prepared state in its log, what does slide 14 say it does?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="Its own OK doesn't tell it how the other participants voted, so it can't know the coordinator decided to commit.">Commits the transaction, since it voted OK.</li>
+      <li data-option="b" data-explain="Another participant may already have received Commit. Aborting alone could leave the nodes in different states, so slide 14 sends a prepared transaction to the coordinator instead.">Aborts the transaction, since the coordinator is gone.</li>
+      <li data-option="c" data-explain="A prepared transaction must be resolved one way or the other; the participant promised it could commit.">Ignores the transaction until the next checkpoint.</li>
+      <li data-option="d" data-explain="Slide 14: &quot;If local txn in prepared state, contact coordinator.&quot; Slide 23: 2PC blocks if the coordinator fails after the prepare message is sent, until the coordinator recovers.">Contacts the coordinator to learn the outcome, and stays blocked until it gets one.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="quiz-question">With early acknowledgement after prepare, when does the client hear that its transaction succeeded?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="The coordinator needs every vote before it can promise anything.">As soon as the coordinator has sent Prepare to every participant.</li>
+      <li data-option="b" data-explain="Slide 16: if all nodes vote to commit, the coordinator can acknowledge before the commit phase finishes. On slide 17, Success! goes out before Phase2: Commit, after 6 of the 12 messages.">Once every participant has voted OK, before the commit phase finishes.</li>
+      <li data-option="c" data-explain="That is plain 2PC, without the optimization (slide 11).">After every participant has acknowledged the commit phase.</li>
+      <li data-option="d" data-explain="No page flushing is involved, and NO-FORCE wouldn't require it anyway.">After every participant has flushed its dirty data pages to disk.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="c">
+    <p class="quiz-question">A Paxos group has 5 nodes. Using the notes' "2F + 1 nodes, at least F + 1 working", how many nodes can fail while the group still makes progress, and which F does 2PC correspond to?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="5 = 2F + 1 gives F = 2, not 1. F = 1 describes a 3-node group.">1 can fail; 2PC is F = 1.</li>
+      <li data-option="b" data-explain="With 4 failures only 1 of 5 nodes is left, which is not a majority.">4 can fail; 2PC is F = 4.</li>
+      <li data-option="c" data-explain="5 = 2F + 1 gives F = 2: three working nodes are a majority. The notes: 2PC sets F = 0, one coordinator and no tolerated failure.">2 can fail; 2PC is F = 0.</li>
+      <li data-option="d" data-explain="Paxos does not block while a majority is available (slide 19), so it tolerates some failures.">None can fail; 2PC is F = 2.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="ask-your-teacher">
+    Something unclear? For example, why a prepared participant may not abort on its own while one that hasn't voted may, why early acknowledgement is safe, or why Paxos needs only a majority when 2PC needs every vote. Ask your teacher (me) before moving on.
+  </div>
+
+  <p class="cite">Primary sources: CMU 15-445/645 Fall 2025 Lecture #23 <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf">slides</a> 11 and 37–46 and <a href="https://15445.courses.cs.cmu.edu/fall2025/notes/23-distributed1.pdf">notes</a> (section 5); Lecture #24 <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf">slides</a> 7–23 and 41 and <a href="https://15445.courses.cs.cmu.edu/fall2025/notes/24-distributed2.pdf">notes</a> (section 2); Lecture #18 slides 28–30 and Lecture #22 slides 14 and 18 for the warm-up; Homework #6 Question 3(c), with the <a href="https://15445.courses.cs.cmu.edu/fall2025/files/hw6-sols.pdf">official solutions</a>; BusTub <code>src/include/concurrency/transaction_manager.h</code>, <code>src/include/concurrency/lock_manager.h</code>, <code>src/include/recovery/log_record.h</code> and <code>src/include/common/config.h</code> at commit d49b823; the Go port's <code>concurrency/transaction_manager.go</code>.</p>
+
+  <div class="lesson-nav">
+    <a href="./u10-01-architectures-partitioning.html">← Distributed Architectures and Partitioning</a>
+    <a href="../index.html">Course contents</a>
+    <a href="./u10-03-replication-cap.html">Next: Replication, CAP, and PACELC →</a>
+  </div>
+</main>
+<script src="../assets/checklist.js"></script>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

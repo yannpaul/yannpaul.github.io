@@ -1,0 +1,362 @@
+<!-- Mirrored to yannpaul.github.io/learning/go_db_internals/ by .github/workflows/publish-lessons.yml on every push to main. This file is the source of truth — edit here, not in the destination repo. -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unit 10 · Lesson 1 · Distributed Architectures and Partitioning</title>
+<link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+<main>
+  <p class="eyebrow">Database Internals in Go · Unit 10 · Lesson 1</p>
+  <h1>Distributed Architectures and Partitioning</h1>
+  <p class="subtitle">Tell a distributed DBMS from a parallel one, classify shared-everything, shared-nothing and shared-disk systems, decide between pushing a query to the data and pulling the data to the query, and predict which keys move when a hash-partitioned cluster gains or loses a node.</p>
+
+  <p class="lede">Unit 10 is optional, and it has no project. BusTub and this course's Go port are single-node systems: one process with one buffer pool over one database file, and nothing in either is distributed. Lectures #23 and #24 take the components you built in Units 1 to 9 and ask what changes when one logical database runs on many machines. This lesson covers how those machines share resources and how the DBMS splits the data among them. Lesson 2 covers how a transaction that touches several machines commits.</p>
+
+  <div class="repeat-banner">Warm-up: retrieval from earlier lessons</div>
+
+  <div class="quiz" data-answer="c">
+    <p class="quiz-question">Unit 3, Lesson 2: a static hash table puts a key in slot <code>hash(key) % N</code>, with N fixed in advance. What does the DBMS do when the table fills up?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="That is extendible hashing, one of the dynamic schemes, which resize a little at a time.">It splits only the bucket that overflowed, doubling the directory if it has to.</li>
+      <li data-option="b" data-explain="That is linear hashing, another dynamic scheme.">It chains an overflow bucket to the full slot and splits the bucket at the split pointer.</li>
+      <li data-option="c" data-explain="A static table can only be rebuilt, which is very expensive: changing N changes the slot of almost every key. This lesson meets the same problem with machines in place of slots.">It builds a new table twice as large and rehashes every key into it.</li>
+      <li data-option="d" data-explain="A hash table never drops keys to make room. Eviction is what a buffer pool does to pages.">It evicts the oldest key to make room, as a buffer pool evicts a page.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="quiz-question">Unit 5, Lesson 6: Lecture #14 separates parallel DBMSs from distributed ones. Which description fits a distributed DBMS?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="Lecture #14's definition, and Lecture #23 repeats it on slide 5. Everything in this unit follows from communication being slow and unreliable.">Its resources can be far apart on a slower interconnect, so communication costs and failures can't be ignored.</li>
+      <li data-option="b" data-explain="One machine with one buffer pool is a single node, which is neither of the two.">Its resources sit in one machine and share a single buffer pool.</li>
+      <li data-option="c" data-explain="That is the parallel DBMS: close resources, a high-speed interconnect, cheap and reliable communication.">Its resources are close together on a high-speed interconnect, and communication is cheap and reliable.</li>
+      <li data-option="d" data-explain="That describes a federated database, which connects different DBMS products. The parallel/distributed split is about distance and the network between the nodes.">It runs a different DBMS product on each machine behind one query interface.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="quiz-question">Unit 9, Lesson 2: what is change data capture?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="That is recovery. Change data capture sends changes to systems outside the database.">Replaying the log after a crash to restore committed changes, starting from the latest checkpoint.</li>
+      <li data-option="b" data-explain="CDC propagates individual changes as they happen. Its three approaches are reading the WAL, triggers and timestamps.">Copying the whole database file to another machine at every checkpoint.</li>
+      <li data-option="c" data-explain="The dirty page table is recovery bookkeeping inside the DBMS, not a feed to other systems.">Recording which pages changed since the last backup, using the dirty page table.</li>
+      <li data-option="d" data-explain="Lecture #21, slide 33. The notes add that the log that makes changes durable can feed replicas, and Lecture #23 has a primary ship its log to its replicas (Lesson 3).">Automatically propagating a database's changes to external systems to keep them in sync, for example by reading the WAL.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <h2>Why distribute a database</h2>
+
+  <p>Lecture #23 opens with the single-node stack you have built (query planning, concurrency control, operator execution, access methods, recovery, the buffer pool manager and the disk manager), then draws four copies of it wired together: "Databases are hard. Distributed databases are harder" (slide 4).</p>
+
+  <p>Slide 5 repeats the distinction from Unit 5. In a <strong>parallel DBMS</strong> the nodes are physically close, connected by a high-speed LAN, and communication cost is assumed to be small; the notes add that "one does not need to worry about nodes crashing or packets getting dropped." In a <strong>distributed DBMS</strong> the nodes can be far from each other and connected by a public network, so communication cost and problems can't be ignored: nodes can crash and packets can get dropped.</p>
+
+  <p>The notes define a distributed DBMS as one that divides a single logical database across multiple physical resources, and the application is usually unaware that the data is split. The two goals are <strong>fault tolerance</strong>, so that a single node failure doesn't take down the entire system, and <strong>scalability</strong>, so that the DBMS can store data that doesn't fit on one node. The building blocks stay the ones you know (slide 6): optimization and planning, concurrency control, and logging and recovery, adapted to many nodes.</p>
+
+  <p>The notes call the target <strong>data transparency</strong>: users shouldn't have to know where data is physically located, or how tables are partitioned or replicated, and a SQL query that works on a single-node DBMS should work the same on a distributed one. Slide 7 lists the questions a design has to answer. How does the application find data, and where does it send queries? How does the DBMS execute a query on distributed data: by pushing the query to the data, or by pulling the data to the query? How does it divide the database across resources? How does it ensure correctness? This lesson takes the first three. Correctness starts in Lesson 2.</p>
+
+  <h2>System architectures</h2>
+
+  <p>A distributed DBMS's <strong>system architecture</strong> specifies which shared resources the CPUs can access directly. That decides how CPUs coordinate with each other and where they retrieve and store the database's objects (slide 9). Slide 10 names four.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L23-system-architectures-p13.png" alt="Four boxes. Shared-Everything: one CPU, memory and disk stacked, labelled Most Common. Shared-Nothing: three CPU, memory and disk stacks under a red bar labelled Network, labelled Common (Decreasing). Shared-Disk: three CPU and memory stacks above a Network bar that leads to one shared disk, labelled Common (Increasing). Shared-Memory: CPUs above a network bar and memory, covered by a large black X, labelled Non-Existent?" loading="lazy">
+    <figcaption>Where the network sits defines the architecture. Shared-nothing puts it between whole nodes; shared-disk puts it between the nodes' private memories and one storage layer. Shared-memory is crossed out (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=13">Lecture #23, slide 10</a>).</figcaption>
+  </figure>
+
+  <ul>
+    <li><strong>Shared-everything</strong>: one node runs its workers on local CPUs with its own local memory and a local disk. The notes call this the architecture of a single-node DBMS, and slide 10 calls it the most common. BusTub is one.</li>
+    <li><strong>Shared-nothing</strong>: each node has its own CPU, memory and local disk, and nodes communicate only over the network (slide 11). The slide lists better performance and efficiency, but capacity is harder to scale and consistency harder to ensure. The notes explain the capacity problem: to grow, the DBMS has to physically move data to the new nodes. Before cloud storage platforms, this was the common way to build a distributed DBMS.</li>
+    <li><strong>Shared-disk</strong>: nodes access a single logical disk through an interconnect, but each has its own private memory (slide 13). The storage is a distributed file system or an object store. The execution layer scales independently of the storage layer, nodes can still use direct attached storage as a slower and larger cache, and the slide credits this design with enabling data lakes and serverless systems.</li>
+    <li><strong>Shared-memory</strong>: CPUs share one memory address space and disk. The notes say most DBMSs don't use it because a network as fast as CPU and memory is expensive, and slide 10 marks it "Non-Existent?".</li>
+  </ul>
+
+  <p>Slide 12 shows what growing a shared-nothing system involves. Two nodes start with partitions P1 (IDs 1–150) and P2 (IDs 151–300), and the application finds them through catalog metadata. A request for IDs 100 and 200 goes to P1's node, which fetches ID 200 from P2's node over the network. Then a third node arrives.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L23-shared-nothing-add-node-p18.png" alt="An application server on the left and a Catalog Meta-Data cloud, linked by dotted arrows to three nodes, each with its own CPU, memory and disk. The top node holds P1, ID:1-100; the middle node holds P3, ID:101-200; the bottom node holds P2, ID:201-300. Red arrows point from the top and the bottom node into the middle one." loading="lazy">
+    <figcaption>The new node takes P3 (IDs 101–200), so rows physically move to it from both P1 and P2. This data movement is why the slide calls shared-nothing harder to scale (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=18">Lecture #23, slide 12</a>).</figcaption>
+  </figure>
+
+  <p>In a shared-disk system (slide 14), the nodes fetch pages from shared storage, and a node added later reads the pages it needs itself, so no data moves. A write, on the other hand, has to be announced to the other nodes.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L23-shared-disk-update-p24.png" alt="An application server sends Update 101 to the top of three nodes, each with a CPU and memory but no disk. A red arrow labelled Page ABC goes from that node to a Storage box of disks on the right. Dotted arrows curve from the top node to the two nodes below it." loading="lazy">
+    <figcaption>The node that handles Update 101 writes Page ABC to shared storage, and the dotted arrows tell the other two nodes about it (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=24">Lecture #23, slide 14</a>).</figcaption>
+  </figure>
+
+  <p>The notes give the reason for those dotted arrows: memory is local, so when data is modified, the change must be communicated to the other CPUs in case they hold that data in memory. In Unit 2's terms, every shared-disk node has its own buffer pool over the same pages, and a page that one node changes is stale in the others' frames. In exchange, the notes say, adding storage nodes or execution nodes doesn't affect the layout or location of data in the other layer.</p>
+
+  <p class="lecture-clip"><a href="https://www.youtube.com/watch?v=IFLQBWY6dlE&amp;t=733s">#23 Distributed Databases Pt. 1, "System architectures" (12:13)</a>, <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=11">slides 9–14</a>: the four architectures, then the shared-nothing and shared-disk examples step by step.</p>
+
+  <h2>Push the query or pull the data</h2>
+
+  <p>The architecture also determines where the database's data files are, and so where a query's work can happen (slide 15). There are two approaches, and they are not mutually exclusive (slide 16):</p>
+  <ul>
+    <li><strong>Push query to data</strong>: send the query, or a part of it, to the node that holds the data, and do as much filtering and processing as possible there before anything crosses the network.</li>
+    <li><strong>Pull data to query</strong>: bring the data to the node that is executing the query. This is necessary when there are no compute resources where the database files are located.</li>
+  </ul>
+
+  <figure class="slide">
+    <img src="../assets/slides/L23-push-query-to-data-p29.png" alt="The query SELECT * FROM R JOIN S ON R.id = S.id. An application server sends it to the upper node, which holds P1, R.id:1-100 and S.id:1-100. A red arrow labelled R join S IDs [101,200] goes down to the lower node, which holds P2, R.id:101-200 and S.id:101-200, and an arrow labelled Result: R join S goes back up." loading="lazy">
+    <figcaption>Pushing the query: P1's node asks P2's node to join IDs 101–200, which it holds for both R and S, and gets back only the join result (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=29">Lecture #23, slide 17</a>).</figcaption>
+  </figure>
+
+  <figure class="slide">
+    <img src="../assets/slides/L23-pull-data-to-query-p31.png" alt="The same query. The upper node, labelled P1, ID:1-100, and the lower node, labelled P2, ID:101-200, have a CPU and memory but no disk. Red arrows labelled Page ABC and Page XYZ run from a Storage box on the right to the two nodes, and the upper node sends R join S IDs [101,200] to the lower one." loading="lazy">
+    <figcaption>Pulling the data: on shared-disk, each node is responsible for an ID range but stores none of it, so it fetches its pages from storage before it can join (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=31">Lecture #23, slide 18</a>).</figcaption>
+  </figure>
+
+  <p>Pushing filters to the data is the network version of Unit 5's predicate pushdown: the earlier the DBMS discards rows, the fewer rows it ships. Lesson 4 returns to joins whose inputs sit on different nodes.</p>
+
+  <h2>Partitioning</h2>
+
+  <p><strong>Partitioning</strong> splits the database across multiple resources: disks, nodes or processors. NoSQL systems call it <strong>sharding</strong>. The DBMS runs query fragments on each partition and combines the results into a single answer (slide 19). The notes give the goal: maximize <strong>single-node transactions</strong>, those that access data on only one partition, because then the DBMS doesn't need to coordinate with concurrent transactions running on other nodes.</p>
+
+  <p>There are three ways to split:</p>
+  <ul>
+    <li><strong>Naive table partitioning</strong> assigns an entire table to a single node (slide 20). It assumes that each node has enough storage for a whole table, and it is ideal only if queries never join tables stored on different nodes and access patterns are uniform. The ideal query is <code>SELECT * FROM table1</code> (slide 21). The notes add that it doesn't scale.</li>
+    <li><strong>Vertical partitioning</strong> (notes only) splits a table's attributes into separate partitions. Each partition also stores tuple information so that the original record can be reconstructed.</li>
+    <li><strong>Horizontal partitioning</strong> splits a table's tuples into disjoint subsets based on a <strong>partitioning key</strong> and a scheme (slide 22). Choose the column or columns that divide the database equally in size, load or usage. The schemes are hashing, ranges, predicates and round robin. The lecture works hashing; the ID ranges in the figures above are range partitioning.</li>
+  </ul>
+
+  <p>Slide 23 hashes five tuples with keys a to e: <code>hash(a)%4</code> is P2, b goes to P4, c to P3, d to P2 and e to P1. The ideal query names the partitioning key in an equality predicate, <code>SELECT * FROM table WHERE partitionKey = ?</code>, because one partition can answer it alone.</p>
+
+  <p>Who "has" a partition depends on the architecture (slides 24–25). On shared-disk, one node is responsible for IDs 1 and 2 and another for IDs 3 and 4, but all four live in shared storage; a node asked for IDs 3 and 2 hands ID 2 to the node responsible for it. The notes name the two cases:</p>
+  <ul>
+    <li><strong>Logical partitioning</strong>: a node is responsible for a set of keys but doesn't store them. It is common in shared-disk systems.</li>
+    <li><strong>Physical partitioning</strong>: a node is responsible for a set of keys and physically stores them. It is common in shared-nothing systems.</li>
+  </ul>
+
+  <p class="lecture-clip"><a href="https://www.youtube.com/watch?v=IFLQBWY6dlE&amp;t=2466s">#23 Distributed Databases Pt. 1, "Data partitioning strategies" (41:06)</a>, <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=33">slides 19–26</a>: naive, horizontal and hash partitioning, logical and physical partitioning, and what goes wrong when a partition is added.</p>
+
+  <h2>Adding a partition to hash(key) % N</h2>
+
+  <p>Slide 26 adds a fifth partition and rehashes the same keys with <code>% 5</code>.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L23-hash-mod-n-reshuffle-p54.png" alt="A table of five rows, with the key column a to e labelled Partitioning Key. Beside the rows: hash(a)%5 = P4, hash(b)%5 = P3, hash(c)%5 = P5, hash(d)%5 = P1, hash(e)%5 = P3. Below, Ideal Query: SELECT * FROM table WHERE partitionKey = ?. On the right, partitions P1 to P4 and a new unlabelled fifth one, with red arrows moving data between them." loading="lazy">
+    <figcaption>With <code>% 5</code>, every one of the five keys lands somewhere new: a moves from P2 to P4, b from P4 to P3, c from P3 to the new P5, d from P2 to P1, and e from P1 to P3 (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=54">Lecture #23, slide 26</a>).</figcaption>
+  </figure>
+
+  <p>The five keys are typical. A key keeps its partition only if <code>h % 4 == h % 5</code>, and both depend only on <code>h % 20</code>. Of the 20 residues, only 0, 1, 2 and 3 give the same answer under both, so with a uniform hash 80% of all keys move. In general, growing from N to N + 1 partitions keeps only about 1/(N + 1) of the keys in place. The notes put it plainly: when a node is added or removed, a lot of data has to be shuffled around, and the fix is a hashing scheme that can add or remove partitions without reorganizing the entire database.</p>
+
+  <p>This is the static hash table problem from the warm-up, with nodes in place of slots, and moving a key now means sending a tuple over the network.</p>
+
+  <h2>Consistent hashing</h2>
+
+  <p><strong>Consistent hashing</strong> assigns every node a location on a logical ring. The hash of each partitioning key also maps to a location on the ring, and the node closest to the key in the clockwise direction is responsible for it (notes). On slide 27 the ring runs from 0 to 1.0, with 1.0 at the top.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L23-consistent-hashing-ring-p60.png" alt="A circle with 1.0 at the top and 0.5 at the bottom. Nodes P1 at the upper right, P2 at the lower right and P3 at the left, each with a database icon. A red arrow marks hash(key1) just clockwise of 1.0 and curves on to P1. Another red arrow, whose label is cut off at the left edge, marks a point on the lower left and curves up to P3." loading="lazy">
+    <figcaption>A key belongs to the first node clockwise from its hash: key1 lands just past 1.0 and goes to P1, and key2, on the lower left, goes to P3 (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=60">Lecture #23, slide 27</a>).</figcaption>
+  </figure>
+
+  <p>When P4 is added between P2 and P3, the only keys whose first node clockwise changes are the ones that hash between P2 and P4. They used to reach P3 first, and now they reach P4.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L23-consistent-hashing-new-node-p62.png" alt="The same ring with a black node P4 added at the lower left, between P2 and P3, pointed at by a red arrow whose New Partition label is cut off at the left edge. A red arrow labelled If hash(key)=P4 runs from P3's database to P4's." loading="lazy">
+    <figcaption>P4 takes over part of P3's arc, so keys move only from P3 to P4. P1's and P2's keys stay where they were (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=62">Lecture #23, slide 27</a>).</figcaption>
+  </figure>
+
+  <p>Removing a node, for example after a failure, works the same way in reverse: its keys now reach the next node clockwise first, and nobody else's keys change owner. The notes: "keys are only moved between nodes adjacent to the new/removed node". They put the amount at a 1/n fraction of the keys. More exactly, what moves is the arc of the ring the node covered, which is 1/n of the keys when the n nodes are evenly spaced; on a ring with uneven gaps, a node can cover much more or much less.</p>
+
+  <p>The ring also places copies. A <strong>replication factor</strong> of k means that each key is stored at the k closest nodes in the clockwise direction (notes). Slide 27 ends with six nodes and k = 3.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L23-consistent-hashing-replication-p66.png" alt="A ring with six nodes. Clockwise from 1.0 at the top: P1, P6, P2, then 0.5 at the bottom, P4, P3 and P5. Three red arrows run from hash(key1), just past 1.0, to P1, P6 and P2. A label reads Replication Factor = 3." loading="lazy">
+    <figcaption>With replication factor 3, key1 is stored on the three nodes clockwise from its hash: P1, P6 and P2. If P1 fails, two copies are still live (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=66">Lecture #23, slide 27</a>).</figcaption>
+  </figure>
+
+  <p>The slide's logos for consistent hashing are Couchbase, Snowflake, Aerospike, Memcached, Cassandra, Riak and Scylla.</p>
+
+  <div class="idiom">
+    <span class="idiom-label">A ring in Go</span>
+    <p>This sketch is not part of the course code. Keep the nodes' positions in a sorted slice; the owner of a key is the first position at or after its hash, wrapping to the start past the top of the ring. <code>sort.Search</code> is the binary search for exactly that, and <code>hash64</code> stands for any 64-bit hash, such as FNV-1a from <code>hash/fnv</code>.</p>
+<pre><code>type Ring struct {
+	points []uint64          // node positions, sorted
+	owner  map[uint64]string // position -&gt; node name
+}
+
+func (r *Ring) Owner(key string) string {
+	h := hash64(key)
+	i := sort.Search(len(r.points), func(i int) bool { return r.points[i] &gt;= h })
+	if i == len(r.points) {
+		i = 0 // past the last node: wrap around the top of the ring
+	}
+	return r.owner[r.points[i]]
+}</code></pre>
+    <p>Adding a node inserts one position, which changes the answer only for hashes between the new position and the one before it, so only those keys move.</p>
+  </div>
+
+  <h2>Rendezvous hashing</h2>
+
+  <p><strong>Rendezvous hashing</strong>, also called highest-random-weight hashing, needs no ring. For each key, the DBMS computes one hash value per partition over the key concatenated with the partition's identifier, and assigns the key to the partition with the highest value (slide 28). In the slide's first frame, hash(a + node1) = 100, hash(a + node2) = 90 and hash(a + node3) = 80, so a goes to node1. Ranking the nodes by score for every key gives each key a preference list.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L23-rendezvous-hashing-p74.png" alt="Left, text: For each key, generate a hash value per partition by concatenating the partition's identifier to hashed key. Assign key to a partition based on the hash value with the highest weight. Consistent Hashing is a specialized form of Rendezvous Hashing. Right, a table titled Assigned Node, one row per key. a: node1, node2, node3, node4. b: node2, node3, node4, node1. c: node3, node4, node1, node2. d: node4, node2, node3, node1. node4 is in red, and a dotted box around the first column marks the assigned node. Bottom: logos of Yellowbrick, Apache Ignite, Druid and Kafka." loading="lazy">
+    <figcaption>After node4 joins, it appears in every key's ranking, but it comes first only for d. So d is the only key that moves (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=74">Lecture #23, slide 28</a>).</figcaption>
+  </figure>
+
+  <p>The notes state the rule: when nodes join or leave, only keys whose top-ranked partition changed must be moved. A new node wins only the keys for which it scores highest, so it takes about 1/(n + 1) of them, and nothing else moves. Slide 28 calls consistent hashing a specialized form of rendezvous hashing, and the notes call it a specialized optimization of it. Its logos are Yellowbrick, Apache Ignite, Druid and Kafka.</p>
+
+  <p class="lecture-clip"><a href="https://www.youtube.com/watch?v=IFLQBWY6dlE&amp;t=3400s">#23 Distributed Databases Pt. 1, "Consistent hashing" (56:40)</a>, <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=55">slides 27–28</a>: the ring, adding P4 to P6, replication factor 3, then rendezvous hashing's rankings.</p>
+
+  <h2>Where BusTub stands</h2>
+
+  <p>In these terms BusTub is shared-everything. A <code>BusTubInstance</code> owns one disk manager, one buffer pool manager, one catalog and one transaction manager, and the Go port's <code>bustub.Instance</code> has the same fields. BusTub's only networking code is <code>tools/nc-shell/nc-shell.cpp</code>: it creates one <code>BusTubInstance("db.bustub")</code>, listens on the loopback address on port 23333, and starts one thread per client connection, each running SQL against that same instance. Many clients talking to one node don't make a distributed system. The Go port has no counterpart; <code>cmd/</code> holds only <code>shell</code> and <code>btree_printer</code>.</p>
+
+  <p>Project 3 uses the word differently: the <code>PARTITION BY</code> of its window functions groups rows inside one query's window computation. It has nothing to do with splitting a database across nodes.</p>
+
+  <p>Nothing in this unit is yours to implement in the course code. The closest single-node relative of this lesson is BusTub's disk-based extendible hash table (<code>src/container/disk/hash/</code>), which solves the "N changed" problem for one table on one node by splitting one bucket at a time.</p>
+
+  <h2>Work it out</h2>
+
+  <p>Decide each one and say why before opening the result.</p>
+
+  <ul class="todo">
+    <li class="todo-item" data-todo-id="u10l1-mod-fraction">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u10l1-mod-fraction-cb">
+        <label for="u10l1-mod-fraction-cb">A cluster with <code>hash(key) % 10</code> partitioning grows to 11 partitions. With a uniform hash, about what fraction of the keys stays where it is?</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p>When does <code>h % 10</code> equal <code>h % 11</code>?</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The method</summary>
+          <div class="reveal-body"><p>Both remainders depend only on <code>h % 110</code>. Count the residues from 0 to 109 that give the same answer under both, as the lesson did for 4 and 5 with residues mod 20.</p></div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>The result</summary>
+          <div class="reveal-body"><p><strong>About 1/11, roughly 9%.</strong> Only residues 0 to 9 agree, 10 of 110, so about 91% of the keys move to make room for one new node.</p></div>
+        </details>
+      </div>
+    </li>
+    <li class="todo-item" data-todo-id="u10l1-hrw-remove">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u10l1-hrw-remove-cb">
+        <label for="u10l1-hrw-remove-cb">Start from slide 28's four-node rankings (a: node1 node2 node3 node4; b: node2 node3 node4 node1; c: node3 node4 node1 node2; d: node4 node2 node3 node1). node1 fails. Which keys move, and where to?</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p>Removing a node doesn't change any other node's score for a key. Whose top choice was node1?</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The method</summary>
+          <div class="reveal-body"><p>Delete node1 from each ranking and read off the new first entry. A key moves only if its first entry changed.</p></div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>The result</summary>
+          <div class="reveal-body"><p><strong>Only a moves, to node2.</strong> b, c and d keep node2, node3 and node4 at the top. node1's keys go to their own second choices, which can be different nodes for different keys.</p></div>
+        </details>
+      </div>
+    </li>
+    <li class="todo-item" data-todo-id="u10l1-rf3-fail">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u10l1-rf3-fail-cb">
+        <label for="u10l1-rf3-fail-cb">On slide 27's six-node ring with replication factor 3, key1 is stored on P1, P6 and P2. P6 fails. Following the notes' rule, which nodes should hold key1 now, and which of them needs a new copy?</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p>The rule is "the k closest nodes in the clockwise direction". Which nodes come after P2?</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The method</summary>
+          <div class="reveal-body"><p>Walk clockwise from key1's hash, skipping P6: P1, P2, and then the next node past P2, through 0.5.</p></div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>The result</summary>
+          <div class="reveal-body"><p><strong>P1, P2 and P4; P4 needs a copy.</strong> P1 and P2 keep theirs, so key1 is never unavailable, and only P4 gains data. Only keys whose three replicas included P6 are affected at all.</p></div>
+        </details>
+      </div>
+    </li>
+  </ul>
+
+  <div class="callout"><!-- homework-box -->
+    <p class="callout-label">The homework behind these questions</p>
+    <p>The questions marked HW6 come from CMU's Homework #6: <a href="https://15445.courses.cs.cmu.edu/fall2025/files/hw6-clean.pdf#page=6">Question 3</a>, with the original figures. Work each one out on paper first, then click the option you got. The quiz tells you at once whether it matches CMU's official answer, and explains why. To compare your working step by step, open the official solutions for <a href="https://15445.courses.cs.cmu.edu/fall2025/files/hw6-sols.pdf#page=8">Question 3</a>.</p>
+  </div>
+
+  <h2>Check your understanding</h2>
+
+  <div class="quiz" data-answer="c">
+    <p class="quiz-question">HW6 Q3(d), true or false: "With consistent hashing, if a node fails, then only a subset and not all keys will be reshuffled among the remaining nodes." Which statement matches the official answer?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="That is hash(key) % N: on slide 26 all five example keys move. Avoiding it is the point of the ring.">False: when the node count changes, every key is rehashed and most keys move.</li>
+      <li data-option="b" data-explain="The failed node's keys all go to one node, its clockwise successor, because that is now the first node clockwise from each of them.">True: the failed node's keys are spread evenly over all the remaining nodes.</li>
+      <li data-option="c" data-explain="The official answer is True (&quot;See motivation of consistent hashing&quot;). The notes: keys are only moved between nodes adjacent to the new or removed node. Every other key still reaches the same node first.">True: only the failed node's keys move, all of them to the next node clockwise.</li>
+      <li data-option="d" data-explain="The failed node's keys still have to be served. Under the clockwise rule they now belong to its successor, which already holds copies when the replication factor is above 1.">False: no key moves until the failed node comes back.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="quiz-question">In Lecture #23's classification, which architecture is BusTub, including when several clients connect through <code>nc-shell</code>?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="Shared-nothing is about nodes that each own a CPU, memory and disk and talk over a network. A thread per client is still one node.">Shared-nothing, because each client connection runs in its own thread.</li>
+      <li data-option="b" data-explain="The notes: a single-node DBMS uses a shared-everything architecture. nc-shell creates one BusTubInstance and listens only on the loopback address, so every client thread talks to that one node.">Shared-everything: one node with its own CPU, memory and disk.</li>
+      <li data-option="c" data-explain="Shared-disk means several nodes with private memories sharing one logical disk. BusTub has one node.">Shared-disk, because all clients read the same database file.</li>
+      <li data-option="d" data-explain="The architectures classify what nodes share. Threads sharing one process's memory are just one node.">Shared-memory, because the threads share one buffer pool.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="quiz-question">When is pulling data to the query necessary, rather than pushing the query to the data?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="A filter is a reason to push: slide 16 says to do as much filtering as possible where the data resides.">When the query has a WHERE clause.</li>
+      <li data-option="b" data-explain="Slide 17 pushes exactly that case: both tables' rows for IDs 101–200 sit on one node, which joins them locally.">When both tables are partitioned on the join key.</li>
+      <li data-option="c" data-explain="A slow network favours pushing work to the data, so that less crosses it.">When the network is slower than reading the local disk.</li>
+      <li data-option="d" data-explain="Slide 16: pulling is necessary when there are no compute resources where the database files are located, as in slide 18's shared storage.">When there are no compute resources where the database files are located.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="quiz-question">What is the difference between logical and physical partitioning?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="The notes define both this way. Logical partitioning is common in shared-disk systems, where the data lives in shared storage; physical partitioning is common in shared-nothing ones.">A logically partitioned node is responsible for keys it doesn't store; a physically partitioned node stores its keys.</li>
+      <li data-option="b" data-explain="Splitting columns is vertical partitioning, and splitting rows is horizontal partitioning.">Logical partitioning splits a table's columns; physical partitioning splits its rows.</li>
+      <li data-option="c" data-explain="Both are defined by where the keys are stored, whatever the scheme that assigns them.">Logical partitioning assigns keys by range; physical partitioning assigns them by hash.</li>
+      <li data-option="d" data-explain="Slide 24's shared-disk node uses its logical partitioning to hand a request for ID 2 to the node responsible for it.">Logical partitions exist only in the catalog; physical partitions are what queries read.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="quiz-question">On slide 27's ring, P4 is added between P2 and P3: going clockwise from P2 you reach P4 and then P3. Which keys change owner?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="Rehashing everything is what hash(key) % N does. On the ring, a key's owner changes only if its first node clockwise changes.">Every key, because the ring now has four nodes instead of three.</li>
+      <li data-option="b" data-explain="Keys between P2 and P4 used to reach P3 first and now reach P4. Slide 27's arrow &quot;If hash(key)=P4&quot; runs from P3 to P4.">The keys that hash between P2 and P4, which move from P3 to P4.</li>
+      <li data-option="c" data-explain="Only one neighbour is affected. P1 and P2 are still the first node clockwise for all of their keys.">Some keys from each of P1, P2 and P3, so that P4 gets a quarter of the ring.</li>
+      <li data-option="d" data-explain="Keys just before P2 still reach P2 first; P4 lies beyond P2.">The keys that hash just before P2, which move from P2 to P4.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="ask-your-teacher">
+    Something unclear? For example, why shared-disk nodes still have to tell each other about writes, why logical partitioning makes sense only when the data sits in shared storage, or why adding one node to <code>hash(key) % N</code> moves almost every key while the ring moves only one arc. Ask your teacher (me) before moving on.
+  </div>
+
+  <p class="cite">Primary sources: CMU 15-445/645 Fall 2025 Lecture #23 <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf">slides</a> 4–28 and <a href="https://15445.courses.cs.cmu.edu/fall2025/notes/23-distributed1.pdf">notes</a> (sections 1–4); Lecture #14 slide 5 and Lecture #21 slide 33 for the warm-up; Homework #6 Question 3(d), with the <a href="https://15445.courses.cs.cmu.edu/fall2025/files/hw6-sols.pdf">official solutions</a>; BusTub <code>src/include/common/bustub_instance.h</code>, <code>tools/nc-shell/nc-shell.cpp</code>, <code>src/binder/bind_select.cpp</code> and <code>src/container/disk/hash/</code> at commit d49b823; the Go port's <code>bustub/instance.go</code> and <code>cmd/</code>.</p>
+
+  <div class="lesson-nav">
+    <a href="./u9-04-aries-recovery.html">← ARIES Recovery: Analysis, Redo, and Undo</a>
+    <a href="../index.html">Course contents</a>
+    <a href="./u10-02-distributed-transactions-commit.html">Next: Distributed Transactions: Two-Phase Commit and Paxos →</a>
+  </div>
+</main>
+<script src="../assets/checklist.js"></script>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

@@ -1,0 +1,328 @@
+<!-- Mirrored to yannpaul.github.io/learning/go_db_internals/ by .github/workflows/publish-lessons.yml on every push to main. This file is the source of truth — edit here, not in the destination repo. -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unit 10 · Lesson 3 · Replication, CAP, and PACELC</title>
+<link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+<main>
+  <p class="eyebrow">Database Internals in Go · Unit 10 · Lesson 3</p>
+  <h1>Replication, CAP, and PACELC</h1>
+  <p class="subtitle">Compare the ways a distributed DBMS keeps copies of its data (primary-replica or multi-primary, synchronous or asynchronous, continuous or on commit, active-active or active-passive), explain what the CAP theorem forces a system to give up when the network splits, and use PACELC to name the latency cost of consistency when nothing has failed.</p>
+
+  <p class="lede">Lesson 1 split a database across nodes, so that each key lives in one place. If that node dies, its keys are unreachable. Lecture #23 answers with replication: keep several copies of each object on different nodes. Copies raise a new question that a single node never faced: when one copy changes, when do the others see the change, and what does a reader get in between? This lesson follows the lecture's design decisions for replication, then Lecture #24's CAP and PACELC theorems, which say what a replicated system must trade away when the network fails and when it doesn't.</p>
+
+  <div class="repeat-banner">Warm-up: retrieval from earlier lessons</div>
+
+  <div class="quiz" data-answer="a">
+    <p class="quiz-question">Unit 9, Lesson 2: under the write-ahead logging protocol, when may the DBMS tell the application that a transaction has committed?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="The DBMS appends a COMMIT record and flushes all of the transaction's log records to stable storage before it acknowledges. Its data pages may still be only in memory (NO-FORCE). Synchronous replication in this lesson extends the same rule to the replicas' logs.">Once the transaction's log records, through its COMMIT record, are on stable storage.</li>
+      <li data-option="b" data-explain="The log buffer is volatile, so a crash would lose a COMMIT record that only exists there.">As soon as its COMMIT record has been appended to the in-memory log buffer.</li>
+      <li data-option="c" data-explain="That is FORCE. Under NO-FORCE, commit never waits for data pages; it waits only for the log flush.">Once every page the transaction modified has been written to disk.</li>
+      <li data-option="d" data-explain="Checkpoints bound recovery time. A commit does not wait for one.">After the next checkpoint has recorded the transaction as finished.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="quiz-question">Unit 7, Lesson 1: what does the C in ACID mean in Lecture #17?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="That is isolation: each transaction runs as if alone.">A transaction runs as if no other transaction were running at the same time.</li>
+      <li data-option="b" data-explain="That is durability.">Every change of a committed transaction survives a crash.</li>
+      <li data-option="c" data-explain="That is atomicity: all or nothing.">A transaction's changes are applied completely or not at all.</li>
+      <li data-option="d" data-explain="Slide 16: the database accurately models the real world, which in practice means integrity constraints that hold before and after each transaction. Keep this definition in mind: CAP's consistency, later in this lesson, means something else.">The database keeps modelling the real world: its integrity constraints hold before and after each transaction.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="quiz-question">Unit 5, Lesson 6: what separates a distributed DBMS from a parallel one?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="Both kinds present one logical database, and a query must return the same result as on a single node.">Only a distributed DBMS presents the application with a single logical database.</li>
+      <li data-option="b" data-explain="Lecture #14, slide 5: parallel resources are close together on a fast interconnect, with cheap and reliable communication; distributed ones can be far apart, and communication costs and failures can't be ignored. Lost messages are exactly what this lesson's network partitions are.">Its nodes can be far apart, and communication costs and failures can't be ignored.</li>
+      <li data-option="c" data-explain="Both can run many workers. The difference is distance and the reliability of the network between them.">Only a distributed DBMS runs more than one worker at a time.</li>
+      <li data-option="d" data-explain="Nothing in the definition is about storage devices; it is about how the resources communicate.">Its nodes must all share a single disk.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <h2>Why replicate, and what there is to decide</h2>
+
+  <p>Slide 29 of Lecture #23 gives the reason: the DBMS can <strong>replicate</strong> a database across redundant nodes to increase availability. Replication combines with the choices of Lesson 1: a replicated database can be partitioned or not, and shared-nothing or shared-disk. Lesson 1's consistent hashing already had a version of it, where a replication factor of 3 stores each key on the three nodes clockwise from its hash. The slide then lists four design decisions, and the next sections take them in order:</p>
+  <ul>
+    <li>the replica configuration: which copies accept writes;</li>
+    <li>the propagation scheme: whether a commit waits for the other copies;</li>
+    <li>the propagation timing: when log records are sent;</li>
+    <li>the update method: whether each copy re-executes the transaction or receives its changes.</li>
+  </ul>
+
+  <h2>Primary-replica and multi-primary</h2>
+
+  <p>Slide 30 gives two replica configurations.</p>
+  <ul>
+    <li>In <strong>primary-replica</strong>, all updates to an object go to a designated primary for that object. The primary propagates them to its replicas by shipping logs. Read-only transactions may be allowed to read from the replicas. If the primary goes down, the DBMS holds an election to select a new primary.</li>
+    <li>In <strong>multi-primary</strong>, transactions can update an object at any replica. The replicas must then synchronize with each other using an atomic commit protocol, the subject of Lesson 2.</li>
+  </ul>
+
+  <figure class="slide">
+    <img src="../assets/slides/L23-replica-configurations-p77.png" alt="Two panels. Left, Primary-Replica: an arrow labelled Writes, Reads points into a database labelled Primary, and dotted red arrows run from it to two smaller databases labelled Replicas; an arrow labelled Reads points into the top replica. Right, Multi-Primary: arrows labelled Writes, Reads point into each of two databases, Node 1 and Node 2, which are joined by a dotted two-headed arrow." loading="lazy">
+    <figcaption>In primary-replica, writes enter at one node and flow one way, while replicas may take reads. In multi-primary, both nodes take writes and must synchronize with each other in both directions (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=77">Lecture #23, slide 31</a>).</figcaption>
+  </figure>
+
+  <p>Both configurations keep several full copies of each object. The difference is where a write may start. Primary-replica orders all writes to an object at one node, so the replicas only replay what the primary decided. Multi-primary lets two nodes accept conflicting writes to the same object at the same time, which is why it needs Lesson 2's protocols.</p>
+
+  <p>Slide 32 adds a safety threshold, <strong>K-safety</strong>. K is the number of replicas of each data object that must always be available. If the number of available replicas of some object drops below K, the DBMS halts execution and takes itself offline.</p>
+
+  <h2>When the primary acknowledges a commit</h2>
+
+  <p>When a transaction commits on a replicated database, the DBMS has to decide whether to wait for the transaction's changes to reach the other nodes before it acknowledges the commit to the application (slide 33). That is the <strong>propagation scheme</strong>, and it has two levels:</p>
+  <ul>
+    <li><strong>Synchronous</strong> propagation, labelled "Strong Consistency": the primary sends the updates to the replicas and waits until they acknowledge that they have fully applied, that is logged, the changes (slide 34).</li>
+    <li><strong>Asynchronous</strong> propagation, labelled "Eventual Consistency": the primary returns the acknowledgement to the client immediately, without waiting for the replicas to apply the changes.</li>
+  </ul>
+
+  <figure class="slide">
+    <img src="../assets/slides/L23-sync-async-propagation-p83.png" alt="Left, the text of Approach #1, Synchronous, and Approach #2, Asynchronous. Right, two diagrams of a primary and a replica. Synchronous: Commit? arrives at the primary, which sends Flush? to the replica; the replica says Flush!, then an Ack goes back from the replica to the primary and an Ack from the primary to the client. Asynchronous: Commit? arrives, Ack goes straight back to the client, and Flush? is sent on to the replica with no acknowledgement shown." loading="lazy">
+    <figcaption>In the synchronous diagram the client's Ack comes after the replica's Flush! and Ack. In the asynchronous one the client's Ack leaves the primary while the Flush? to the replica is still on its way (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=83">Lecture #23, slide 34</a>).</figcaption>
+  </figure>
+
+  <p>The labels tell you what a reader on a replica can see. With synchronous propagation, a transaction the client was told about is already logged at the replicas. With asynchronous propagation, a read at a replica right after the acknowledgement can still return the old value, and the copies agree only later. Unit 7, Lesson 1 met <strong>eventual consistency</strong> in Lecture #17's note: a committed transaction may not see the updates of an older committed transaction, which developers find hard to reason about. Asynchronous replication is one way to end up there.</p>
+
+  <p>The synchronous rule is the commit rule from the warm-up, applied at more than one node. A single node acknowledges once its COMMIT record is on stable storage. A synchronous primary also waits for each replica to have the changes in its log.</p>
+
+  <h2>When log records are sent, and who executes the transaction</h2>
+
+  <p>The <strong>propagation timing</strong> (slide 35) decides when the primary sends a transaction's log records:</p>
+  <ul>
+    <li><strong>Continuous</strong>: the DBMS sends log messages immediately as it generates them. It must then also send a commit or abort message, because the replica has received the records of a transaction that may still abort.</li>
+    <li><strong>On commit</strong>: the DBMS sends a transaction's log messages to the replicas only once the transaction commits. It doesn't waste time sending log records for transactions that abort.</li>
+  </ul>
+
+  <p>The <strong>update method</strong> (slide 36) decides what a replica does with a transaction:</p>
+  <ul>
+    <li><strong>Active-active</strong>: the transaction executes at each replica independently, and at the end the DBMS has to check that it produced the same result at each replica.</li>
+    <li><strong>Active-passive</strong>: each transaction executes at a single location, which propagates its changes to the replicas. This can be physical or logical replication.</li>
+  </ul>
+  <p>The slide warns that this is not the same distinction as primary-replica against multi-primary. That one is about where writes may enter. This one is about whether replicas re-execute the transaction or receive its effects. "Physical or logical" is Unit 9, Lesson 2's choice of logging scheme again: ship the byte-level changes to pages, or ship the operations.</p>
+
+  <p class="lecture-clip"><a href="https://www.youtube.com/watch?v=IFLQBWY6dlE&amp;t=3958s">#23 Distributed Databases Pt. 1, "Replication and consistency" (1:05:58)</a>, <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=75">slides 29–36</a>: replica configurations, K-safety, synchronous and asynchronous propagation, propagation timing and the update method.</p>
+
+  <div class="idiom">
+    <span class="idiom-label">Your database, and Go</span>
+    <p>Replication reuses the log you studied in Unit 9. The primary ships its log to the replicas (slide 30), a synchronous replica acknowledges once it has logged the changes (slide 34), and Lecture #21's slide 33 already listed reading the WAL as a way to do change data capture. BusTub is a single node with nothing replicated, and its logging path is a stub, so there is nothing here to build.</p>
+    <p>In Go terms (this mapping is mine, not CMU's), a synchronous primary's commit handler sends the change to each replica's goroutine and then blocks until every acknowledgement has arrived, much as <code>errgroup.Group.Wait</code> blocks until every goroutine has returned. An asynchronous handler starts the sends and replies to the client at once, so a reader on a replica may get there before the replica's goroutine has applied the change. The synchronous handler is only as fast as its slowest replica, which is the PACELC trade-off at the end of this lesson.</p>
+  </div>
+
+  <h2>The CAP theorem</h2>
+
+  <p>Lecture #24 turns from how copies are kept to what they can promise. Slide 24 states the <strong>CAP theorem</strong>, proposed in the late 1990s (the notes name Eric Brewer, and say it was proved in 2002 at MIT): a distributed database cannot always be consistent, always available and network partition tolerant. The slide states the consequence as a choice: during a network partition, a DBMS provides either consistency or availability. A <strong>network partition</strong> is a failure in which some nodes can no longer exchange messages with others, although each group keeps running.</p>
+
+  <p>Slides 25 to 27 define the three properties with one primary and one replica, both starting with A=1 and B=8.</p>
+
+  <h3>Consistency</h3>
+
+  <p>One application sets A=2 at the primary. The change reaches the replica, and the primary acknowledges. Then another application reads A at the replica and gets 2. The slide's callout is the rule: if the primary says the transaction committed, the change should be immediately visible on the replicas.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L24-cap-consistency-p64.png" alt="Two application servers at the top corners, a primary and a replica database at the bottom, joined by a red two-headed arrow labelled NETWORK. Left: the application sends Set A=2 and receives ACK; the primary holds A=2 and B=8, and a dotted arrow copies A=2 to the replica. Right: the other application sends Read A to the replica and gets A=2. A callout reads: If Primary says the txn committed, then it should be immediately visible on replicas." loading="lazy">
+    <figcaption>The write is acknowledged at the primary and read at the replica, and the reader sees it. CAP's consistency is about that read: once a write is acknowledged, no node may return the older value (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=64">Lecture #24, slide 25</a>).</figcaption>
+  </figure>
+
+  <p>The notes make it precise: consistency here is <strong>linearizability</strong> for operations on all nodes. Once a write completes, all future reads return the value of that write or of a later one. And once a read has returned a value, future reads return that value or the value of a later write. This is not ACID's consistency from the warm-up, which is about integrity constraints. An asynchronous replica that serves a stale read after the acknowledgement breaks CAP's consistency even though no constraint is violated.</p>
+
+  <h3>Availability</h3>
+
+  <p>On slide 26 the replica goes down. Both applications keep working: one reads B, the other reads A, and the primary answers both (B=8, A=1). The notes define <strong>availability</strong> as every node that is up being able to satisfy every request.</p>
+
+  <h3>Partition tolerance</h3>
+
+  <p>On slide 27 no node fails; the network between the two does. Each side can still reach its own application, but not the other node. The replica, cut off from its primary, makes itself a primary. Then one application sets A=2 on the left, the other sets A=3 on the right, and both writes are acknowledged. When the network comes back, the two nodes hold different values of A.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L24-cap-two-primaries-p81.png" alt="Two application servers and two databases, now both labelled Primary, the right one in red, joined by the NETWORK arrow. Left: Set A=2 and ACK, and the left database holds A=2, B=8. Right: Set A=3 and ACK, and the right database holds A=3, B=8. Dotted arrows run in both directions between the two A values." loading="lazy">
+    <figcaption>After the partition, both nodes act as primary, and each acknowledged a different write to A. The dotted arrows mark the network coming back, with a different value of A on each side (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=81">Lecture #24, slide 27</a>).</figcaption>
+  </figure>
+
+  <p>The notes define <strong>partition tolerance</strong> as the system still operating correctly despite some message loss between nodes that are trying to reach consensus on values. Slide 27 shows a system that stayed available during the partition, since both applications got their ACK, and paid with consistency: a reader can now get A=2 or A=3 depending on the node it asks.</p>
+
+  <h2>What to do during a partition</h2>
+
+  <p>Slide 28 gives the two ways out.</p>
+  <ul>
+    <li>Choice #1, halt the system: stop accepting updates in any partition that does not have a majority of the nodes.</li>
+    <li>Choice #2, allow the split and reconcile the changes: let each side of the partition keep accepting updates. When the network reconnects, perform reconciliation to decide the "correct" version of every record that was updated. The slide names two methods: <strong>last update wins</strong> on the server side, and <strong>vector clocks</strong> on the client side.</li>
+  </ul>
+  <p>The slide puts a "Don't Do This!" marker beside the reconciliation bullets. Slide 27 shows why: both writes were acknowledged. If reconciliation keeps A=3 as the last update, the application that was told its A=2 committed has lost a committed write without being told.</p>
+
+  <p>Choice #1 keeps consistency. Its majority rule is the same arithmetic as Paxos in Lesson 2: two disjoint groups can't both contain more than half of the nodes, so at most one side of any split can accept updates. The notes put it this way: if a system chooses consistency and partition tolerance, updates are not allowed until a majority of nodes are reconnected, which is what traditional and NewSQL DBMSs typically do. The notes add that NoSQL systems tend to give up consistency instead.</p>
+
+  <p>The majority side keeps working under choice #1, which matters for the homework question below. With 5 nodes split 3 and 2, the side of 3 still commits; only the side of 2 stops. With an even number of nodes a split can leave nobody in charge: 4 nodes split 2 and 2 have no majority on either side (a majority of 4 is 3), so no update is accepted anywhere until the network heals.</p>
+
+  <p>HW6 Question 3(b) asks whether a distributed DBMS can immediately commit a transaction under network partitioning without any loss of data consistency. The official answer is False, because that would violate the CAP theorem. Read the question as being about any transaction, on any side: a transaction that arrives at a side without a majority can't commit under choice #1, and committing on both sides is slide 27. A transaction on the majority side can still commit, which is why the quiz below adds "always" to the question.</p>
+
+  <p class="lecture-clip"><a href="https://www.youtube.com/watch?v=pQh5fka3FC0&amp;t=2680s">#24 Distributed Databases Pt. 2, "CAP theorem" (44:40)</a>, <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=58">slides 24–27</a>: the theorem and the consistency, availability and partition tolerance examples. The next two chapters are "PACELC theorem" (48:55) and "Partition tolerance strategies" (52:13).</p>
+
+  <h2>PACELC: the cost of consistency without a partition</h2>
+
+  <p>CAP only speaks about the moment the network fails. Slide 29 gives the 2010 extension, <strong>PACELC</strong>, which adds the trade-off between consistency and latency. The notes spell out the acronym: if there is a partition (P), choose between availability (A) and consistency (C); else (E), when the system runs normally without partitions, choose between latency (L) and consistency (C).</p>
+
+  <p>Slide 30 shows the normal case. The primary is in us-east, with one replica in us-west and one in eu-east. An application sets A=2 at the primary, which propagates the change to both replicas, and they acknowledge. Only then does the primary acknowledge to the application.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L24-latency-vs-consistency-p89.png" alt="A primary labelled us-east holding A=2, with a red hourglass beside it, and an application server above it. On the right, two replicas, labelled us-west and eu-east, each holding A=2 and each with an ACK box. A callout from the hourglass reads: Trade-off between how long to wait for acknowledgements and the latency of the DBMS." loading="lazy">
+    <figcaption>Both replicas have applied A=2 and sent their ACKs, and the primary is still waiting (the hourglass) before it can answer the application. The wait is the price of consistency with no failure at all (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=89">Lecture #24, slide 30</a>).</figcaption>
+  </figure>
+
+  <p>The callout names the trade-off: how long to wait for acknowledgements against the latency of the DBMS. In Lecture #23's terms, synchronous propagation chooses consistency and pays a round trip to the farthest replica on every commit. Asynchronous propagation chooses latency and lets a replica serve a stale read.</p>
+
+  <p class="lecture-clip"><a href="https://www.youtube.com/watch?v=pQh5fka3FC0&amp;t=3210s">#24 Distributed Databases Pt. 2, "Latency vs consistency" (53:30)</a>, <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=83">slides 29–30</a>: PACELC and the three-region example.</p>
+
+  <h2>Work it out</h2>
+
+  <p>Decide each one and say why before opening the result.</p>
+
+  <ul class="todo">
+    <li class="todo-item" data-todo-id="u10l3-five-node-split">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u10l3-five-node-split-cb">
+        <label for="u10l3-five-node-split-cb">A 5-node DBMS follows choice #1 of slide 28, and the network splits it into a group of 3 and a group of 2. Which group may accept updates, and could both ever accept them at once?</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p>How many nodes make a majority of 5, and how many nodes would two disjoint majorities need?</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The method</summary>
+          <div class="reveal-body"><p>Apply slide 28's rule to each group: does it have more than half of the 5 nodes? Then count the nodes two such groups would need.</p></div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>The result</summary>
+          <div class="reveal-body"><p>Only the group of 3: it holds 3 of 5 nodes, a majority, so it keeps accepting updates. The group of 2 stops accepting them until a majority is reconnected. Two disjoint majorities of 5 would need at least 6 nodes, so both groups can never accept updates at the same time, whatever the split.</p></div>
+        </details>
+      </div>
+    </li>
+    <li class="todo-item" data-todo-id="u10l3-last-update-wins">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u10l3-last-update-wins-cb">
+        <label for="u10l3-last-update-wins-cb">Take slide 27 under choice #2. When the network returns, server-side reconciliation decides that "Set A=3" was the last update. What does the database hold, and what does each application believe?</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p>Which messages did each application receive during the partition?</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The method</summary>
+          <div class="reveal-body"><p>Last update wins keeps one value per record. Compare the value kept with the ACK each application holds.</p></div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>The result</summary>
+          <div class="reveal-body"><p>Both nodes end with A=3. The right-hand application is correct. The left-hand application received an ACK for A=2 and believes its write committed, but that write has been thrown away without any message to it. This is why slide 28 marks reconciliation "Don't Do This!" and why choice #2 gives up consistency.</p></div>
+        </details>
+      </div>
+    </li>
+    <li class="todo-item" data-todo-id="u10l3-timing-abort">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u10l3-timing-abort-cb">
+        <label for="u10l3-timing-abort-cb">A transaction generates 1,000 log records on the primary and then aborts. What does the primary send to the replicas under continuous propagation, and what under on-commit propagation?</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p>When does each timing send a record, and how does a replica learn the transaction's outcome?</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The method</summary>
+          <div class="reveal-body"><p>Read slide 35's two bullets for each approach and apply them to a transaction that never commits.</p></div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>The result</summary>
+          <div class="reveal-body"><p>Continuous: all 1,000 records, each as it is generated, followed by an abort message so the replicas know to discard them. On commit: nothing, because the records are sent only once the transaction commits. That is slide 35's point: on commit doesn't waste time on aborted transactions, while continuous gets committed changes to the replicas sooner.</p></div>
+        </details>
+      </div>
+    </li>
+  </ul>
+
+  <div class="callout"><!-- homework-box -->
+    <p class="callout-label">The homework behind these questions</p>
+    <p>The questions marked HW6 come from CMU's Homework #6: <a href="https://15445.courses.cs.cmu.edu/fall2025/files/hw6-clean.pdf#page=6">Question 3</a>, with the original figures. Work each one out on paper first, then click the option you got. The quiz tells you at once whether it matches CMU's official answer, and explains why. To compare your working step by step, open the official solutions for <a href="https://15445.courses.cs.cmu.edu/fall2025/files/hw6-sols.pdf#page=8">Question 3</a>.</p>
+  </div>
+
+  <h2>Check your understanding</h2>
+
+  <div class="quiz" data-answer="c">
+    <p class="quiz-question">HW6 Q3(b), reworded: can a distributed DBMS always commit a transaction immediately during a network partition, without any loss of data consistency?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="2PC needs every participant's vote, and a participant on the other side of the partition can't send one. Lecture #24, slide 15: the coordinator then treats the missing vote as an abort after a timeout.">Yes, if it commits every transaction with two-phase commit.</li>
+      <li data-option="b" data-explain="A node's own log never reaches the other side of the partition. On slide 27 both nodes recorded and acknowledged their writes, and they still disagree.">Yes, if every node first writes the transaction to its own log.</li>
+      <li data-option="c" data-explain="The official answer is False: it would violate the CAP theorem. Under choice #1 a transaction on a side without a majority can't commit, and committing on both sides is slide 27's divergence. A transaction on the majority side can still commit, which is why the question says &quot;always&quot;.">No: during a partition it has to give up either availability or consistency.</li>
+      <li data-option="d" data-explain="&quot;Immediately&quot; means before the partition heals. On slide 27 the two acknowledged writes conflict as soon as they are made, and reconciliation later throws one of them away.">Yes, as long as the partition heals before anyone reads the data.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="quiz-question">With synchronous propagation, when does the primary acknowledge a commit to the client?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="Acknowledging before the replicas have the change is asynchronous propagation, labelled eventual consistency on slide 33.">As soon as its own log is flushed, before it contacts the replicas.</li>
+      <li data-option="b" data-explain="Lecture #23, slide 34: the primary sends the updates and waits for the replicas to acknowledge that they fully applied (logged) them. The diagram's client Ack comes after the replica's Flush! and Ack.">After the replicas acknowledge that they have logged the changes.</li>
+      <li data-option="c" data-explain="Application servers don't vote on commits. The replicas are the ones the primary waits for.">After a majority of the application servers confirm the write.</li>
+      <li data-option="d" data-explain="Checkpoints bound recovery time on one node. They play no part in propagation.">At the next checkpoint, once the replicas' dirty pages are flushed.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="quiz-question">What does "consistency" mean in the CAP theorem, as Lecture #24 teaches it?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="That is the C of ACID (Lecture #17), a different notion. A stale read violates CAP's consistency without breaking any constraint.">Every transaction leaves the integrity constraints satisfied.</li>
+      <li data-option="b" data-explain="That is eventual consistency, the label Lecture #23 gives asynchronous propagation. CAP's consistency allows no window of stale reads.">All replicas hold the same value some time after updates stop.</li>
+      <li data-option="c" data-explain="That is availability in the notes' definition.">Every node that is up can answer every request.</li>
+      <li data-option="d" data-explain="The notes call it linearizability: once a write completes, all future reads return that write or a later one. Slide 25: if the primary says the transaction committed, the change should be immediately visible on the replicas.">Once a write completes, every later read on any node returns it or a later write.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="quiz-question">A 4-node DBMS follows choice #1 of slide 28. The network splits it into two groups of 2 nodes. What happens to updates?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="A majority of 4 is 3, and neither group has 3. The notes: updates are not allowed until a majority of nodes are reconnected. With an odd number of nodes, one side of a two-way split always has a majority.">Neither group accepts updates until a majority of the nodes is reconnected.</li>
+      <li data-option="b" data-explain="Accepting updates on both sides and reconciling them later is choice #2, not choice #1.">Both groups accept updates and reconcile them when the network returns.</li>
+      <li data-option="c" data-explain="The rule counts nodes. The group holding the old primary has 2 of 4, which is not a majority.">The group that holds the old primary keeps accepting updates.</li>
+      <li data-option="d" data-explain="Choice #1 stops all updates in any partition without a majority, whatever object they touch.">Each group accepts updates to the objects whose primary it holds.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="c">
+    <p class="quiz-question">What does PACELC add to the CAP theorem?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="Neither theorem, as Lecture #24 states them, says where partitions can happen.">Partitions inside one data center can be ignored.</li>
+      <li data-option="b" data-explain="Durability is not part of either theorem as taught. PACELC's extra letters are E, L and C.">Durability is traded against availability during a partition.</li>
+      <li data-option="c" data-explain="Notes: else (E), when the system runs normally without partitions, one has to choose between latency (L) and consistency (C). Slide 30: the primary in us-east waits for the ACKs from us-west and eu-east.">Without a partition, a system still trades latency against consistency.</li>
+      <li data-option="d" data-explain="PACELC keeps the availability-or-consistency choice for the partitioned case (the PAC part).">Paxos removes the choice between consistency and availability.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="ask-your-teacher">
+    Something unclear? For example, how CAP's consistency differs from ACID's, why the majority side of a partition may keep committing while the HW6 statement is still False, or why active-passive is a different choice from primary-replica. Ask your teacher (me) before moving on.
+  </div>
+
+  <p class="cite">Primary sources: CMU 15-445/645 Fall 2025 Lecture #23 <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf">slides</a> 29–36; Lecture #24 <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf">slides</a> 24–30 and <a href="https://15445.courses.cs.cmu.edu/fall2025/notes/24-distributed2.pdf">notes</a> (section 3); Lecture #21 slides 30 and 33 and Lecture #17 slide 16 for the links to Units 9 and 7; Homework #6 Question 3(b), with the <a href="https://15445.courses.cs.cmu.edu/fall2025/files/hw6-sols.pdf">official solutions</a>.</p>
+
+  <div class="lesson-nav">
+    <a href="./u10-02-distributed-transactions-commit.html">← Distributed Transactions: Two-Phase Commit and Paxos</a>
+    <a href="../index.html">Course contents</a>
+    <a href="./u10-04-distributed-joins.html">Next: Distributed Joins and the Shuffle →</a>
+  </div>
+</main>
+<script src="../assets/checklist.js"></script>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>
