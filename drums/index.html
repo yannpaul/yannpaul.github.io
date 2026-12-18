@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>First Beats — learn to keep time on the drums</title>
+<meta name="description" content="Your very first drumming lessons: play along with a metronome while the app listens and scores how steady your beat is.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <button class="brand" data-go="home" aria-label="First Beats home">
+    <span class="brand-mark" aria-hidden="true"></span>First Beats
+  </button>
+  <div class="topbar-right">
+    <span id="mic-pill" class="pill">Mic off</span>
+  </div>
+</header>
+
+<main>
+  <!-- HOME -->
+  <section id="screen-home" class="screen">
+    <div class="hero">
+      <h1>Learn to keep a steady beat.</h1>
+      <p class="lead">Grab a pair of sticks and a practice pad (a pillow or a hardcover book works too). Each lesson is 15 minutes of playing along with a metronome. The app listens through your microphone and tells you how close each hit was to the beat.</p>
+    </div>
+
+    <div class="grid-2">
+      <div class="card goal-card">
+        <div class="goal-ring" id="goal-ring" aria-hidden="true"><svg viewBox="0 0 120 120"><circle class="ring-bg" cx="60" cy="60" r="52"/><circle class="ring-fg" id="goal-ring-fg" cx="60" cy="60" r="52" stroke-dasharray="326.73" stroke-dashoffset="326.73"/></svg><div class="goal-ring-text"><strong id="goal-min">0</strong><span>/ 15 min</span></div></div>
+        <div>
+          <h2>Today’s drumming</h2>
+          <p id="goal-text" class="muted">Play for 15 minutes a day. Short, regular practice beats long, rare sessions.</p>
+          <dl class="mini-stats">
+            <div><dt>Day streak</dt><dd id="stat-streak">0</dd></div>
+            <div><dt>Total time</dt><dd id="stat-total">0 min</dd></div>
+            <div><dt>Lessons done</dt><dd id="stat-lessons">0 / 0</dd></div>
+          </dl>
+        </div>
+      </div>
+      <div class="card setup-card" id="setup-card"></div>
+    </div>
+
+    <h2 class="section-title">Lessons</h2>
+    <ol class="lesson-list" id="lesson-list"></ol>
+
+    <h2 class="section-title">Free practice</h2>
+    <div class="card free-card">
+      <p class="muted">Pick your own tempo and play for as long as you like. Counts toward today’s 15 minutes.</p>
+      <div class="free-controls">
+        <label><span>Tempo <output id="free-bpm-out">70</output> BPM</span>
+          <input type="range" id="free-bpm" min="40" max="160" step="1" value="70"></label>
+        <label>Notes
+          <select id="free-sub"><option value="1">1 hit per click</option><option value="2">2 hits per click</option></select></label>
+        <label>Length
+          <select id="free-min"><option value="1">1 min</option><option value="3" selected>3 min</option><option value="5">5 min</option><option value="10">10 min</option><option value="15">15 min</option></select></label>
+        <button class="btn" id="free-start">Start free practice</button>
+      </div>
+    </div>
+
+    <h2 class="section-title">Recent results</h2>
+    <div class="card">
+      <table class="history" id="history-table">
+        <thead><tr><th>When</th><th>Exercise</th><th class="num">Tempo</th><th class="num">On beat</th><th class="num">Score</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="muted" id="history-empty">No results yet. Finish an exercise and it will show up here.</p>
+    </div>
+
+    <details class="card settings" id="settings">
+      <summary><h2>Settings</h2></summary>
+      <div class="settings-grid">
+        <label class="switch-row"><input type="checkbox" id="set-audible"> Play the metronome click out loud
+          <small>Turn this off to follow the visual metronome only. If it’s on, headphones help the app tell your hits apart from the click.</small></label>
+        <label><span>Click volume <output id="set-volume-out"></output></span>
+          <input type="range" id="set-volume" min="0" max="1" step="0.05"></label>
+        <label><span>Hit sensitivity <output id="set-sens-out"></output></span>
+          <input type="range" id="set-sens" min="0.4" max="2.5" step="0.05">
+          <small>Raise it if hits are missed, lower it if the app hears hits you didn’t play.</small></label>
+        <label><span>Timing offset <output id="set-lat-out"></output></span>
+          <input type="range" id="set-lat" min="-100" max="400" step="1">
+          <small>Your device’s audio delay, measured during setup. Only adjust if every hit reads early or late.</small></label>
+      </div>
+      <div class="settings-actions">
+        <button class="btn ghost" data-go="setup">Redo microphone setup</button>
+        <button class="btn danger" id="reset-progress">Reset all progress</button>
+      </div>
+      <p class="muted small">Progress is stored only in this browser (local storage). Nothing is uploaded; the microphone audio is analysed on your device and never recorded to disk.</p>
+    </details>
+  </section>
+
+  <!-- SETUP / CALIBRATION -->
+  <section id="screen-setup" class="screen" hidden>
+    <button class="back" data-go="home">← Home</button>
+    <h1>Microphone setup</h1>
+    <p class="lead">Two quick steps so the app can hear your hits clearly and account for your device’s audio delay.</p>
+
+    <div class="card">
+      <div class="meter-row">
+        <span class="meter-label">Mic level</span>
+        <div class="meter" aria-hidden="true"><div class="meter-fill" data-meter></div><div class="meter-thresh" data-thresh></div></div>
+      </div>
+      <ol class="steps">
+        <li id="step-mic"><h3>1. Turn on the microphone</h3>
+          <p class="muted">Your browser will ask for permission. Set your device a metre or so from where you’ll play.</p>
+          <button class="btn" id="btn-mic">Allow microphone</button>
+        </li>
+        <li id="step-room" class="disabled"><h3>2. Measure the room</h3>
+          <p class="muted">Stay quiet for 3 seconds. If the click is on, you’ll hear it a few times — don’t play yet.</p>
+          <button class="btn" id="btn-room" disabled>Measure</button>
+          <p class="step-result" id="room-result"></p>
+        </li>
+        <li id="step-tap" class="disabled"><h3>3. Play along</h3>
+          <p class="muted">After 4 count-in clicks, hit your pad once on each of the next 8 clicks.</p>
+          <button class="btn" id="btn-tap" disabled>Start</button>
+          <p class="step-result" id="tap-result"></p>
+        </li>
+      </ol>
+      <div id="setup-done" hidden>
+        <p class="ok-msg">✓ All set. You’re ready for your first lesson.</p>
+        <button class="btn" data-go="home">Go to lessons</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- LESSON DETAIL -->
+  <section id="screen-lesson" class="screen" hidden>
+    <button class="back" data-go="home">← Home</button>
+    <div id="lesson-detail"></div>
+  </section>
+
+  <!-- READY (before each exercise) -->
+  <section id="screen-ready" class="screen" hidden>
+    <button class="back" id="ready-back">← Back</button>
+    <div class="card ready-card" id="ready-card"></div>
+  </section>
+
+  <!-- PLAY -->
+  <section id="screen-play" class="screen play" hidden>
+    <div class="play-head">
+      <div>
+        <div class="eyebrow" id="play-eyebrow"></div>
+        <h1 id="play-title"></h1>
+      </div>
+      <div class="play-timer"><span id="play-left">0:00</span><small>left</small></div>
+    </div>
+
+    <div class="session-bar" id="session-bar"><div class="session-fill" id="session-fill"></div><span id="session-text"></span></div>
+
+    <div class="stage">
+      <div class="cue" id="cue">Get ready…</div>
+      <div class="metro" id="metro">
+        <div class="ball" id="ball"></div>
+        <div class="beats" id="beats">
+          <div class="beat down"><span>1</span></div>
+          <div class="and"><span>&amp;</span></div>
+          <div class="beat"><span>2</span></div>
+          <div class="and"><span>&amp;</span></div>
+          <div class="beat"><span>3</span></div>
+          <div class="and"><span>&amp;</span></div>
+          <div class="beat"><span>4</span></div>
+          <div class="and"><span>&amp;</span></div>
+        </div>
+      </div>
+      <div class="hands" id="hands"><span class="hand" id="hand-now">R</span><small>next hand</small></div>
+    </div>
+
+    <div class="hit-row">
+      <div class="hit-msg" id="hit-msg">&nbsp;</div>
+      <div class="strip" aria-hidden="true">
+        <span>early</span>
+        <div class="strip-bar" id="strip-bar"><div class="strip-zone"></div><div class="strip-center"></div></div>
+        <span>late</span>
+      </div>
+    </div>
+
+    <div class="live-stats">
+      <div><span id="live-onbeat">–</span><small>on beat</small></div>
+      <div><span id="live-streak">0</span><small>streak</small></div>
+      <div><span id="live-hits">0</span><small>hits heard</small></div>
+    </div>
+
+    <div class="play-foot">
+      <div class="meter-row">
+        <span class="meter-label">Mic</span>
+        <div class="meter" aria-hidden="true"><div class="meter-fill" data-meter></div><div class="meter-thresh" data-thresh></div></div>
+      </div>
+      <p class="warn" id="play-warn" hidden></p>
+      <button class="btn ghost" id="btn-stop">Stop (Esc)</button>
+    </div>
+  </section>
+
+  <!-- RESULTS -->
+  <section id="screen-results" class="screen" hidden>
+    <div id="results"></div>
+  </section>
+
+  <!-- LESSON DONE -->
+  <section id="screen-lessondone" class="screen" hidden>
+    <div id="lessondone"></div>
+  </section>
+</main>
+
+<div class="tooltip" id="tooltip" role="tooltip" hidden></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
