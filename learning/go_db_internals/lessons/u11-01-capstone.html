@@ -1,0 +1,475 @@
+<!-- Mirrored to yannpaul.github.io/learning/go_db_internals/ by .github/workflows/publish-lessons.yml on every push to main. This file is the source of truth — edit here, not in the destination repo. -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Capstone: Cumulative Review and a Design Question</title>
+<link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+<main>
+  <p class="eyebrow">Database Internals in Go · Capstone</p>
+  <h1>Capstone: Cumulative Review and a Design Question</h1>
+  <p class="subtitle">Trace one change through every layer of the DBMS you built, from the page it lands on to the log record that would make it durable, and design write-ahead logging and ARIES recovery for your own Go code.</p>
+
+  <p class="lede">You have built a buffer pool, a B+tree, a query engine and MVCC, and studied the recovery layer that would sit under all four. The review below goes up the stack in the order the course built it: a short recap of each layer, links back to its lessons, and twelve questions, several of which follow one change across layers. Then comes an open design question with no reference solution: add write-ahead logging and ARIES-style recovery to your Go port, which has neither. CMU's final exam guide for Fall 2025 names Lectures #12 to #24 as the exam's material, and its practice exam can only be downloaded from CMU's network. The questions here come from the homework, checked against CMU's official solutions, and from the code you wrote.</p>
+
+  <p class="lecture-clip"><a href="https://www.youtube.com/watch?v=qiVUf9X6ItM&amp;t=183s">#25 Final Review + Systems Potpourri, "Exam Material Review" (3:03)</a>, <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/25-potpourri.pdf#page=5">slides 5–16</a>: Andy Pavlo's list of what the final covers, layer by layer. The review runs until the "Advanced Scan Optimizations" chapter at 33:42.</p>
+
+  <div class="repeat-banner">Cumulative review: retrieval from the whole course</div>
+
+  <h2>Storage and the buffer pool (Units 1 and 2, Project 1)</h2>
+
+  <p>A disk-oriented DBMS stores its database as fixed-size pages, 8 KB in BusTub, and moves them between disk and memory itself (<a href="./u1-01-disk-oriented-storage.html">Disk-Oriented Storage</a>). A table is a heap file of slotted pages: a slot array at the front of the page, tuple data growing from the back, and a record ID (page ID plus slot number) that names a tuple without saying where in the page its bytes are (<a href="./u1-02-slotted-pages.html">Inside a Page</a>). BusTub's <code>TablePage</code>, which your Go port reads through <code>storage/table/table_page.go</code>, has an 8-byte header (next page ID at offset 0, tuple count at 4, deleted-tuple count at 6) and a 24-byte slot per tuple whose <code>TupleMeta</code> holds the timestamp at offset 8 and the deleted flag at offset 16. Later units added index-organized and log-structured storage, column storage and compression (<a href="./u1-03-index-organized-and-log-structured.html">Lesson 3</a> to <a href="./u1-05-compression.html">Lesson 5</a>).</p>
+
+  <p>Project 1 put a buffer pool in front of those pages: frames, a page table, pin counts and a dirty flag (<a href="./u2-01-buffer-pools.html">Buffer Pools</a>), the ARC replacer (<a href="./u2-03-p1-arc-bookkeeping.html">P1.1</a>, <a href="./u2-04-p1-arc-eviction.html">P1.2</a>), a disk scheduler goroutine that answers on a capacity-1 channel (<a href="./u2-05-p1-disk-scheduler.html">P1.3</a>), page guards whose <code>Drop</code> replaces C++ destructors (<a href="./u2-06-p1-page-guards.html">P1.4</a>), and the manager itself (<a href="./u2-07-p1-bpm-fetch-evict.html">P1.5</a>, <a href="./u2-08-p1-bpm-delete-flush.html">P1.6</a>). The manager never interprets a page's bytes; it only knows whether a frame is dirty. When it evicts a dirty victim, it writes the page back and waits for the write before reusing the frame, all while holding <code>bpmLatch</code>. The design question at the end changes both of those habits.</p>
+
+  <div class="quiz" data-answer="b">
+    <p class="quiz-question">Your finished Project 4 database has a table <code>t(id INT PRIMARY KEY, v INT)</code> with its primary-key B+tree. A transaction runs <code>UPDATE t SET v = v + 1 WHERE id = 7</code>, which leaves the key unchanged, and hasn't committed yet. Which pages in the buffer pool has the statement made dirty?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="The key didn't change, so the index entry for 7 still names the same RID. Project 4 updates the tuple in place behind its version chain and leaves the primary-key index alone.">The table page holding row 7, and the B+tree leaf holding key 7.</li>
+      <li data-option="b" data-explain="Project 4 rewrites the base tuple in its own slot, with the transaction's temporary timestamp in the slot's TupleMeta. The undo log goes into the transaction's in-memory workspace, and the undo link into the transaction manager's in-memory version info. Neither is a page.">Only the table page holding row 7.</li>
+      <li data-option="c" data-explain="Writing each new version as a new tuple is append-only version storage. Project 4 uses delta storage: the table heap keeps the newest version in place, and older ones live in undo logs.">The table page holding row 7, plus the table page that receives a new copy of the row.</li>
+      <li data-option="d" data-explain="The Project 4 writeup stores undo logs within each transaction's in-memory workspace and says BusTub doesn't persist them. No page holds them.">The table page holding row 7, plus a page that stores the transaction's undo log.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="quiz-question">Lecture #04, slide 37: a DBMS writes its file through the operating system's page cache, calls <code>fsync</code>, and the call fails with EIO. What happens on Linux if the DBMS simply calls <code>fsync</code> again?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="Nothing is retried: by the time the first call returns, the kernel no longer considers those pages dirty.">The second call writes the same dirty pages again and succeeds once the device recovers.</li>
+      <li data-option="b" data-explain="The slide says the opposite: the second call reports success.">The second call keeps failing with EIO until the DBMS restarts and reopens its files.</li>
+      <li data-option="c" data-explain="The slide says the pages are marked clean, not kept dirty, and it mentions no EAGAIN.">Linux keeps the pages dirty and returns EAGAIN until the device has written them.</li>
+      <li data-option="d" data-explain="Slide 37: &quot;Linux marks the dirty pages as clean. If the DBMS calls fsync again, then Linux tells you that the flush was successful.&quot; A log manager that retried a failed fsync on a COMMIT record would then report a commit that never reached the disk.">Linux has already marked the pages clean, so the second call reports success although nothing was written.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <h2>Indexes (Units 3 and 4, Project 2)</h2>
+
+  <p>An index is a second structure the DBMS keeps in sync with a table. Unit 3 covered hash tables, static and dynamic (<a href="./u3-01-hash-tables.html">Hash Tables</a>, <a href="./u3-02-dynamic-hashing.html">Dynamic Hashing</a>), the B+tree, whose inner nodes route searches and whose leaves hold keys with record IDs (<a href="./u3-03-bplustree-insert.html">Insert</a>, <a href="./u3-04-bplustree-delete.html">Delete</a>, <a href="./u3-05-bplustree-design.html">Design Choices</a>), Bloom filters and other indexes (<a href="./u3-06-filters-and-other-indexes.html">Lesson 6</a>), and latches with latch crabbing (<a href="./u3-07-latches.html">Lesson 7</a>, <a href="./u3-08-latch-crabbing.html">Lesson 8</a>).</p>
+
+  <p>In Project 2 you laid the tree out on pages: every B+tree page starts with a 12-byte header (page type, size, max size), and a leaf keeps its next-page ID at offset 12 (<a href="./u4-01-p2-pages.html">P2.1</a>). Then came search, insert with leaf and internal splits, delete with borrowing and merging, tombstones, the iterator and concurrent access (<a href="./u4-02-p2-search.html">P2.2</a> to <a href="./u4-09-p2-concurrency.html">P2.9</a>). One insert can change several pages at once: a split writes the full leaf, a new sibling and the parent, and a root split adds a new root and updates the header page.</p>
+
+  <div class="quiz" data-answer="c">
+    <p class="quiz-question">In your finished Project 4 database, transaction T deletes the row whose primary key is 7 and commits at timestamp 9. Later, with no transaction running, garbage collection removes T from <code>TxnMap</code>. What does the primary-key B+tree hold for key 7 now?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="Project 4's delete keeps primary-key entries. The writeup: an entry, once created, always points to the same RID and is not removed even if the tuple is marked deleted.">No entry: the delete took key 7 out of its leaf when T deleted the row.</li>
+      <li data-option="b" data-explain="Garbage collection only deletes finished transactions from TxnMap. It touches no page, neither a table page nor an index page.">No entry: garbage collection took key 7 out of its leaf along with T.</li>
+      <li data-option="c" data-explain="The entry stays so that an older snapshot could still reach the row's history through the index. At commit, T stamped its deletion marker with its commit timestamp, 9, and that marker is the base tuple at the RID.">The old entry, pointing to the same RID, whose base tuple is a deletion marker at 9.</li>
+      <li data-option="d" data-explain="Your P2 tombstones are what BPlusTree.Remove leaves in a leaf. Project 4's delete never calls Remove on the primary-key index.">A P2 tombstone for key 7, left in its leaf until the leaf is compacted.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="quiz-question">Lecture #12's hash join can build a Bloom filter over the build side's keys and check it before each probe (the probe filter). Take HW3 Q4(a)'s filter: 8 bits, all 0, and two hash functions whose outputs are taken mod 8. Inserting "Pikachu" hashes to h1 = 4721, h2 = 8395, and "Bulbasaur" to h1 = 1568, h2 = 4207. Which bits are 1 afterwards?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="Pikachu sets 4721 mod 8 = 1 and 8395 mod 8 = 3; Bulbasaur sets 1568 mod 8 = 0 and 4207 mod 8 = 7. The official solution: &quot;we take the modulo of the hashed output and 8.&quot;">Bits 0, 1, 3 and 7</li>
+      <li data-option="b" data-explain="These are Pikachu's bits only. Bulbasaur sets two more.">Bits 1 and 3</li>
+      <li data-option="c" data-explain="These are Bulbasaur's bits only. Pikachu sets two more.">Bits 0 and 7</li>
+      <li data-option="d" data-explain="None of the four hash values is 2 mod 8, so bit 2 stays 0.">Bits 0, 1, 2, 3 and 7</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <h2>Query processing (Units 5 and 6, Project 3)</h2>
+
+  <p>Unit 5 built the operators and the planner's view of them: external merge sort, sort and hash aggregation, the nested loop, sort-merge and hash joins with their I/O costs (<a href="./u5-01-external-sort.html">Lessons 1</a> to <a href="./u5-04-hash-joins.html">4</a>), processing models and access methods, parallel execution (<a href="./u5-05-processing-models-and-access-methods.html">Lesson 5</a>, <a href="./u5-06-parallel-execution.html">Lesson 6</a>), and the optimizer's rewrite rules, plan search and cardinality estimates (<a href="./u5-07-query-optimization-rules-and-search.html">Lesson 7</a>, <a href="./u5-08-statistics-and-cardinality.html">Lesson 8</a>).</p>
+
+  <p>Project 3 turned them into executors behind a real Postgres parser (<a href="./u6-01-p3-sql-pipeline.html">P3.0</a>). Every executor implements <code>Init</code> and a <code>Next</code> that fills a batch of tuples and their RIDs, pulled from the root. You wrote the sequential and index scans, insert, update and delete, aggregation, the three joins, external sort, limit and window functions, and the two optimizer rules (<a href="./u6-02-p3-seq-scan.html">P3.1</a> to <a href="./u6-09-p3-window-functions.html">P3.8</a>). Every change to a table starts in the insert, update and delete executors, which change the table heap and keep the table's indexes in step.</p>
+
+  <div class="quiz" data-answer="d">
+    <p class="quiz-question">HW4 Q1(g)iii, about the index nested loop join that your <code>NestedIndexJoinExecutor</code> implements: which table must have an index on the join key?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="The outer table is read sequentially, one tuple after another, so it needs no index.">Both tables</li>
+      <li data-option="b" data-explain="The probes go into the inner table; the outer table is the one being scanned.">Only the outer table</li>
+      <li data-option="c" data-explain="Building a hash table on one input is the hash join's build phase, a different algorithm.">Neither: the join builds a hash table on the inner table instead</li>
+      <li data-option="d" data-explain="Official: True, &quot;An index nested loop join only requires the inner-table to have an index.&quot; Your executor probes an index of the inner table (the plan's IndexOID and InnerTableOID) for each outer tuple: a Project 2 B+tree lookup per probe.">Only the inner table</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="quiz-question">HW4 Q3(b)iv: R3 has N3 = 16,000 tuples and V(C, R3) = 800 distinct values of C. Assuming uniform data, what is the estimated number of tuples in σ<sub>C≠99</sub>(R3)?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="sel(C = 99) = 1/800, so C = 99 matches 16,000/800 = 20 tuples. Negation takes the complement (Lecture #16, slide 34): 16,000 − 20 = 15,980, the official answer.">15,980</li>
+      <li data-option="b" data-explain="20 is the estimate for C = 99 itself, before taking the complement.">20</li>
+      <li data-option="c" data-explain="This assumes that no tuple has C = 99, but uniformity gives that value 1/800 of the table.">16,000</li>
+      <li data-option="d" data-explain="800 is the number of distinct values of C, not a count of tuples.">800</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <h2>Concurrency control and MVCC (Units 7 and 8, Project 4)</h2>
+
+  <p>Unit 7 defined transactions, ACID and conflict serializability (<a href="./u7-01-transactions-acid-serializability.html">Lesson 1</a>), then three ways to get it: two-phase locking (<a href="./u7-02-two-phase-locking.html">Lesson 2</a>), timestamp ordering and OCC (<a href="./u7-03-optimistic-concurrency-control.html">Lesson 3</a>), lock granularity, phantoms and isolation levels (<a href="./u7-04-lock-granularity-phantoms-isolation.html">Lesson 4</a>), and multi-versioning with snapshot isolation, write skew and the design choices behind MVCC (<a href="./u7-05-mvcc-snapshot-isolation.html">Lesson 5</a>, <a href="./u7-06-mvcc-design.html">Lesson 6</a>).</p>
+
+  <p>Project 4 built optimistic MVCC into your Go port (<a href="./u8-01-p4-timestamps-watermark.html">P4.1</a> to <a href="./u8-08-p4-pk-updates-serializable.html">P4.8</a>). A transaction reads at its read timestamp and commits with a commit timestamp; the watermark is the lowest read timestamp still running. An uncommitted writer marks its tuples with a temporary timestamp, <code>common.TxnStartID</code> plus its transaction ID, and keeps the old values in undo logs in its own memory. Three paths in <code>concurrency/transaction_manager.go</code> matter for recovery. <code>Commit</code> stamps every tuple in the write set with the commit timestamp, a write to a table page per tuple. <code>Abort</code> restores the base tuples from the transaction's undo logs, again writing table pages. <code>GarbageCollection</code> only removes finished transactions from <code>TxnMap</code> and writes no page at all.</p>
+
+  <div class="quiz" data-answer="b">
+    <p class="quiz-question">Your SERIALIZABLE level validates at commit, in the style of OCC backward validation. HW5 Q3(g) asks whether OCC's aborts are wasteful. Which statement matches the official answer?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="The private workspace means nothing in the shared database has to be undone, but the work of the whole read phase is thrown away.">They cost nothing, because the transaction wrote only to its private workspace.</li>
+      <li data-option="b" data-explain="Official: True. Lecture #19, slide 25: &quot;Aborts are more wasteful than in 2PL because they only occur after a txn has already executed.&quot; Your verifyTxn has the same cost: a transaction that fails it has already run every statement.">They are wasteful, because they happen after the transaction has already finished executing.</li>
+      <li data-option="c" data-explain="Validation happens at commit, after the read phase, so the transaction has already read and computed everything.">They happen before the transaction reads anything, so they waste no work.</li>
+      <li data-option="d" data-explain="A transaction that fails validation is aborted (Lecture #19, slide 10); OCC has no waiting.">OCC never aborts a transaction; it delays it until the conflict is gone.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="c">
+    <p class="quiz-question">Row 7's base tuple (7, 'x') was committed at timestamp 4 and has no undo log. Reader R begins with read timestamp 4. Writer W updates the row to (7, 'y') and commits at 5. With R still running, garbage collection runs. What does R's next scan return for row 7, and does garbage collection remove W?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="W's version has timestamp 5, above R's read timestamp 4, so R can't see it.">(7, 'y'), because W committed before the scan; garbage collection removes W.</li>
+      <li data-option="b" data-explain="W updated the tuple in place; Project 4 leaves no second copy of the row in the table heap. The old value exists only in W's undo log, which is why garbage collection must keep W.">(7, 'x'), read from an old copy of the row that W left in the table heap; garbage collection removes W.</li>
+      <li data-option="c" data-explain="The watermark is 4, R's read timestamp. The base timestamp, 5, is above it, so garbage collection follows the chain to W's undo log, whose Ts is 4, at most the watermark: a reader at the watermark needs that log, so W is marked and kept. R applies the same log to the base and gets (7, 'x').">(7, 'x'), rebuilt from the base tuple and W's undo log; garbage collection keeps W.</li>
+      <li data-option="d" data-explain="Garbage collection removes only transactions whose logs no reader at the watermark can reach, so R never finds its chain cut.">Nothing, because the base timestamp is above R's read timestamp and garbage collection has cut the chain.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <h2>Logging and recovery (Unit 9)</h2>
+
+  <p>Unit 9 had no project. A buffer pool that may write an uncommitted transaction's page (STEAL) needs undo, and one that doesn't write a transaction's pages at commit (NO-FORCE) needs redo (<a href="./u9-01-buffer-policies-shadow-paging.html">Buffer Pool Policies</a>). A write-ahead log provides both, as long as every log record reaches disk before the page it describes and a transaction counts as committed only once its COMMIT record is on disk (<a href="./u9-02-write-ahead-logging.html">Write-Ahead Logging</a>). ARIES numbers every record with an LSN, keeps a pageLSN in each page and a flushedLSN in memory, undoes an abort by writing compensation log records, and takes fuzzy checkpoints that record the active transaction table (ATT) and dirty page table (DPT) (<a href="./u9-03-lsns-aborts-checkpoints.html">LSNs, Aborts, and Checkpoints</a>). After a crash it runs analysis, redo and undo (<a href="./u9-04-aries-recovery.html">ARIES Recovery</a>). Neither BusTub nor your Go port has a working log manager, which is where this page's design question starts.</p>
+
+  <div class="quiz" data-answer="a">
+    <p class="quiz-question">Lecture #22, slides 9 and 11: your buffer pool, extended with a write-ahead log, has chosen a dirty victim whose pageLSN is 019. The log on disk ends at 016 (flushedLSN = 016). What has to happen before the page is written out?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="&quot;WAL: Before a page_x is written, pageLSN_x ≤ flushedLSN&quot; (slide 9). Slide 11 shows this exact case: &quot;Not safe to evict because pageLSN &gt; flushedLSN.&quot; Flush the log through 019, or choose another victim.">The log must be flushed at least through record 019.</li>
+      <li data-option="b" data-explain="Commit status doesn't matter: under STEAL, pages with uncommitted changes may be written, as long as their log records are on disk first.">The transaction that wrote record 019 must commit.</li>
+      <li data-option="c" data-explain="STEAL permits writing the page; it is the order of the two writes that the WAL rule fixes.">Nothing: under STEAL any dirty page may be written at any time.</li>
+      <li data-option="d" data-explain="Under STEAL a page with uncommitted changes may be written before its transaction ends; only its log records must go first.">The page must stay in memory until every transaction that changed it has ended.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="quiz-question">HW6 Q2(e), true or false: "In ARIES, only transactions that commit will have an associated TXN-END record in the log." Which statement matches the official answer?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="An abort also ends with TXN-END (Lecture #22, slide 23: write the CLRs, then a TXN-END record, then release locks).">True: an aborted transaction leaves the ATT when its ABORT record is written.</li>
+      <li data-option="b" data-explain="Official: False. &quot;Transactions will commit when the COMMIT log is written, TXN-END is an optimization in the ARIES protocol that indicates it can be removed from the transaction table.&quot; Aborted transactions get one after their CLRs.">False: committed and aborted transactions both get a TXN-END once the DBMS is done with them.</li>
+      <li data-option="c" data-explain="The commit point is the flushed COMMIT record. TXN-END comes later and doesn't need to be flushed right away (slide 14).">True: TXN-END is the record that makes a commit durable.</li>
+      <li data-option="d" data-explain="Checkpoints record the ATT; they don't decide which transactions get a TXN-END.">False: only transactions that were active during a checkpoint get one.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="quiz-question">In your Go port as it stands (Projects 1 to 4, no log manager), a transaction updates a row and <code>Commit</code> returns true. The power fails a moment later. What guaranteed that the update would survive?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="The Go port has no log at all: file_manager.go says the write-ahead log file and its methods were not translated.">The COMMIT record that Commit appended to the log and flushed.</li>
+      <li data-option="b" data-explain="Commit stamps timestamps under commitMu and forces no page: the buffer pool behaves as NO-FORCE.">Commit wrote the transaction's pages to disk before returning.</li>
+      <li data-option="c" data-explain="Undo logs live in each transaction's in-memory workspace, and the Project 4 writeup says BusTub doesn't persist them. They vanish with the power.">The transaction's undo logs, which the transaction manager writes to disk at commit.</li>
+      <li data-option="d" data-explain="Without a log, a committed change reaches disk only if the buffer pool happens to write its page, by evicting or flushing it. Nothing makes that happen before Commit returns, which is the durability gap that Unit 9 described and this page's design question closes.">Nothing: the change is on disk only if the buffer pool happened to write its page back.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <h2>Distributed databases (Unit 10, optional)</h2>
+
+  <p>The optional <a href="./u10-01-architectures-partitioning.html">Unit 10</a> takes the same single-node DBMS and spreads it over many nodes: shared-nothing and shared-disk architectures, partitioning by hash, consistent hashing, replication, and the atomic commit protocols that make a multi-node transaction commit everywhere or nowhere. The two protocols the course studies are two-phase commit, which blocks if the coordinator fails after sending its prepare messages, and Paxos, which keeps going as long as a majority of participants is alive (Lecture #24, slide 23). Both need Unit 9's log: Lecture #24's slide 14 has every node record the outcome of each 2PC phase in a log on non-volatile storage.</p>
+
+  <div class="quiz" data-answer="c">
+    <p class="quiz-question">HW6 Q3(c), true or false: "A DBMS can use either the PAXOS or Two-Phase Commit protocols to support strong consistency for distributed transactions (i.e., transactions that modify data on multiple nodes)." Which statement matches the official answer?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="The official answer accepts Paxos as well as 2PC.">False: only two-phase commit gives strong consistency.</li>
+      <li data-option="b" data-explain="The official answer accepts 2PC as well as Paxos.">False: only Paxos gives strong consistency, because 2PC can block.</li>
+      <li data-option="c" data-explain="Official: True. &quot;2PC is a degenerate case of Paxos, which is a consensus protocol for distributed transactions.&quot; By the Lecture #24 notes, Paxos with 2F + 1 nodes makes progress while F + 1 of them work, and 2PC is the case F = 0. (The notes call those nodes coordinators; on the slides their roles are proposers and acceptors.)">True: either protocol works; 2PC is a degenerate case of Paxos.</li>
+      <li data-option="d" data-explain="Both protocols exist to commit transactions that span nodes.">False: strong consistency needs every transaction to stay on one node.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <h2>Work it out: write-ahead logging and ARIES for the Go port</h2>
+
+  <p>The Go port has no log manager, no log records and no recovery code (Unit 9's <a href="./u9-02-write-ahead-logging.html">Lesson 2</a> showed what BusTub left behind, switched off). Design them. This is a design exercise: there is no reference solution, no test and no checkpoint command. Write down one short paragraph per item before you open its hints. The third hint in each item is a design answer built from the lectures and from your own code; a different answer can be just as good if it keeps the same rules.</p>
+
+  <p>Two parts of the port forget everything at a restart, and the lectures don't cover either. <code>bustub.NewInstanceWithFile</code> says "The catalog is not persistent, as in BusTub", and <code>disk.NewFileManager</code> says the map from page IDs to file offsets "is not persisted: a FileManager always starts with no pages, even when dbFile already exists". Assume for this exercise that both are made durable some other way, so that a restarted instance finds its tables and pages again.</p>
+
+  <p>The rule you are adding is one ordering constraint, enforced in the buffer pool:</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L22-not-safe-to-evict-p16.png" alt="Left, memory: a WAL (Tail) box with 017 T5 BEGIN, 018 T5, A, 4, 5, 019 T5, B, 3, 4, 020 T5 COMMIT. Below it a Buffer Pool page whose pageLSN arrow points to 019. A callout says: Not safe to evict because pageLSN &gt; flushedLSN. A large red question mark sits beside a memory chip. Right, disk: a WAL with records 001 to 016, and a Database page with A=4, B=3, C=2 and a MasterRecord label." loading="lazy">
+    <figcaption>The page's pageLSN is 019, but the log on disk ends at 016, so writing the page now would put a change on disk before its log record. Your buffer pool has to make this check before every write-back (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/22-recovery.pdf#page=16">Lecture #22, slide 11</a>).</figcaption>
+  </figure>
+
+  <p class="lecture-clip"><a href="https://www.youtube.com/watch?v=X2jc4qalNy0&amp;t=463s">#22 Database Recovery, "Log sequence numbers" (7:43)</a>, <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/22-recovery.pdf#page=8">slides 8–15</a>: pageLSN, flushedLSN and the eviction check, then the commit protocol, the two pieces this design changes first.</p>
+
+  <ul class="todo">
+    <li class="todo-item" data-todo-id="u11-sources">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u11-sources-cb">
+        <label for="u11-sources-cb">List every code path in your Go port that changes a page, and decide which log record each change needs and where in the code you append it.</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p>Lecture #22, slide 12: "Update the pageLSN every time a txn modifies a record in the page." So every change to a page that must survive a crash needs its own log record, whoever makes it. Start from the methods that write page bytes, not from the SQL statements, and include the Project 4 paths that run outside any executor.</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The options</summary>
+          <div class="reveal-body">
+            <p>The writers of table pages are few: <code>TableHeap.InsertTuple</code> (which may also link a new page into the heap), <code>UpdateTupleMeta</code>, <code>UpdateTupleInPlace</code> and <code>UpdateTupleInPlaceWithLockAcquired</code>. Their callers are your insert, update and delete executors, <code>Commit</code>'s stamping loop, <code>Abort</code>'s restore, and <code>UpdateTupleAndUndoLink</code>. Index pages change in <code>BPlusTree.Insert</code> and <code>Remove</code>, through splits, merges and root changes. Three things need no log record: <code>GarbageCollection</code>, which writes no page; the undo logs and version links, which live in memory; and your external sort's intermediate pages, which nothing needs after a crash.</p>
+            <p>You can append records in the executors, which know the transaction, or in the table heap, which holds the page's write latch when it changes the bytes. For indexes, you can log each page change, or log nothing and rebuild every index from its table after recovery.</p>
+          </div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>A design answer</summary>
+          <div class="reveal-body">
+            <p>Use physiological records (Lecture #21, slides 30–31): page ID plus slot, with the before and after image. That is also the format of BusTub's switched-off <code>log_record.h</code>, whose UPDATE record holds the RID with the old and new tuple. Include the <code>TupleMeta</code> in both images, because the timestamp and the deleted flag are what Project 4 changes most: an insert writes a tuple with a temporary timestamp, a delete sets the deletion marker, and <code>Commit</code>'s stamp changes only the timestamp. Append the record and set the page's pageLSN while the page's write guard is held, so that the order of LSNs on a page matches the order of its changes; that argues for logging inside the table heap, with the transaction passed in. The record types you need beyond BusTub's list are the ones its format lacks for ARIES: CLR, TXN-END, CHECKPOINT-BEGIN and CHECKPOINT-END.</p>
+            <p>For indexes, Lecture #21's slide 31 shows that physical and physiological logging both need their own index records, and Lecture #22's walk-through simplifies by "Omitting log records for indexes" (slide 13). The simpler path for your port is to rebuild each index from its recovered table, which Lecture #08's bulk insert makes fast (sort the keys, build the leaves bottom-up; slide 63). After a restart no snapshot older than the restart exists, so the rebuilt primary-key index only needs the keys of live tuples.</p>
+          </div>
+        </details>
+      </div>
+    </li>
+
+    <li class="todo-item" data-todo-id="u11-pagelsn">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u11-pagelsn-cb">
+        <label for="u11-pagelsn-cb">Decide where each page stores its pageLSN, and work out what that does to your Project 1 frames and to the table page and B+tree page layouts.</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p>Redo compares a log record's LSN with the pageLSN of the page as it is on disk; slide 38 of Lecture #22 says the DBMS "must retrieve the page from disk for this check". Could the pageLSN live only in <code>FrameHeader</code>? And the buffer pool never interprets a page's bytes: how does it find the pageLSN of a table page, a B+tree leaf and a header page alike?</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The options</summary>
+          <div class="reveal-body"><p>The pageLSN has to be inside the page's bytes, so that it reaches disk with the page. Put it at the same offset in every page format, so that the buffer pool can read it without knowing the page type. That leaves two places: a shared prefix at the start of every page, or a shared trailer at its end. Today the start of each page belongs to its format's header (the table page's next-page ID at offset 0, the B+tree page type at offset 0), and the end of a table page holds tuple data.</p></div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>A design answer</summary>
+          <div class="reveal-body"><p>BusTub's legacy <code>Page</code> class kept the LSN at a fixed offset, 4, of every page (<code>OFFSET_LSN</code>, with a 32-bit <code>lsn_t</code>). For the Go port, a shared 8-byte prefix is the cleanest choice: every format's header moves up by 8 bytes, <code>TablePageHeaderSize</code> and the B+tree header sizes grow, and slot counts such as <code>LeafPageSlotCount</code> shrink a little. The cost is that tests which pin byte offsets, such as the P2 page-layout tests ("NextPageId at offset 12") and the table page test, have to change with the layout. A trailer keeps the headers where they are but moves where the table page's tuple data starts growing down, and changes the slot counts the same way. Pages that are never logged, like your sort's intermediate pages, can carry an LSN no larger than any flushedLSN, so the check never holds them back. <code>FrameHeader</code> can still cache the value, but the bytes in the page are the copy that counts.</p></div>
+        </details>
+      </div>
+    </li>
+
+    <li class="todo-item" data-todo-id="u11-evict">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u11-evict-cb">
+        <label for="u11-evict-cb">Change your buffer pool so that no page reaches disk before its log records: decide where flushedLSN comes from, which write paths check it, and what the buffer pool does when the check fails.</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p>Which of your Project 1 methods write a page to disk? Eviction of a dirty victim is one; <code>FlushPage</code>, <code>FlushPageUnsafe</code>, <code>FlushAllPages</code> and the guards' <code>Flush</code> are others. Your eviction path writes the victim back while holding <code>bpmLatch</code>. What happens to every other goroutine if that path now also waits for a log flush?</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The options</summary>
+          <div class="reveal-body"><p>The buffer pool needs a reference to the log manager, the dependency BusTub's constructor already has and tells Project 1 to ignore. Before writing any dirty page, it compares the page's pageLSN with the log manager's flushedLSN. If the check fails, it can ask the log manager to flush through that pageLSN and wait, or it can pick a different victim whose pageLSN is already covered. The disk scheduler orders requests on the database file only, so the log flush must complete before the page write is scheduled.</p></div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>A design answer</summary>
+          <div class="reveal-body"><p>BusTub's stubbed <code>LogManager</code> states the intended design in a comment: the log is flushed on a timeout, when the log buffer is full, or when the buffer pool forces it, which "only happens when the flushed page has a larger LSN than persistent LSN" (its name for flushedLSN). Apply the check on every write path: the flush methods as well as eviction. A log flush under <code>bpmLatch</code> is correct, but it stalls every fetch for the length of an fsync. Avoiding that means letting the replacer pass over a victim whose pageLSN isn't covered yet, which your ARC <code>Evict</code> can't do today, or flushing the log often enough that the case is rare. Lecture #04's slide 33 gave the same warning for background writing: it must not write dirty pages before their log records are written. Keep a recLSN in each <code>FrameHeader</code> too: set it to the LSN of the change that dirties a clean frame, and clear it when the page is written. The set of dirty frames with their recLSNs is the DPT your checkpoints will record.</p></div>
+        </details>
+      </div>
+    </li>
+
+    <li class="todo-item" data-todo-id="u11-commit">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u11-commit-cb">
+        <label for="u11-commit-cb">Rewrite the order of operations in Project 4's Commit and Abort for a write-ahead log: which records each writes, when the log must be flushed, and when Commit may return true.</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p><code>Commit</code> returning true is the acknowledgement to the application. Lecture #21's slide 24 says to "Make sure that all log records are flushed before it returns an acknowledgement to application". Your <code>Commit</code> also holds <code>commitMu</code> for its whole run, and <code>Abort</code>, by the writeup's rule, must run in parallel without the commit mutex. What does an fsync per commit, inside <code>commitMu</code>, do to throughput?</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The options</summary>
+          <div class="reveal-body"><p>The stamping loop writes table pages, so each stamp needs a log record of its own (the first item). The COMMIT record can go before or after the stamps; it must carry the commit timestamp, because recovery will need it. The flush can happen inside <code>commitMu</code> or after it, and one flush can cover many transactions' COMMIT records. For <code>Abort</code>, each restore is what a compensation log record describes.</p></div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>A design answer</summary>
+          <div class="reveal-body">
+            <p>Commit: take <code>commitMu</code> and compute the commit timestamp as you do today; run <code>verifyTxn</code> for SERIALIZABLE and go to Abort if it fails; stamp each write-set tuple, logging each stamp and setting its pageLSN; append a COMMIT record that carries the commit timestamp; wait until flushedLSN covers that record; publish the new state and last commit timestamp; return true; append TXN-END later, without forcing it (Lecture #22, slide 14). Publishing after the flush means no reader can see a commit that a crash could still erase.</p>
+            <p>That order waits for the flush inside <code>commitMu</code>, so commits pay one fsync each, in series. Group commit (Lecture #21, slide 26) has a log flusher goroutine write the log buffer when it fills or on a timeout, while committers wait on a channel until their LSN is covered, much like the callback channels of your disk scheduler. It only batches commits if they can wait outside <code>commitMu</code>, and P4.1's timestamp logic depends on the mutex: <code>Commit</code> computes its timestamp as the last one plus 1 and publishes it at the end. Deciding how to reserve timestamps so that committers can wait in parallel is part of this design.</p>
+            <p>Abort follows Lecture #22's slide 23: append ABORT; for each write-set change, newest first, append a CLR with the image being restored and its undoNextLSN, then restore the tuple, which you already do; append TXN-END. Don't wait for the CLRs to be flushed before reporting the abort (slide 18). Because aborts run in parallel, appending to the log has to be safe from many goroutines, which BusTub's design gets from an atomic next-LSN counter and a latch on the log buffer. A fresh insert that is aborted becomes a deletion marker with timestamp 0; log that change like any other.</p>
+          </div>
+        </details>
+      </div>
+    </li>
+
+    <li class="todo-item" data-todo-id="u11-checkpoint">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u11-checkpoint-cb">
+        <label for="u11-checkpoint-cb">Design a checkpoint for the port, and decide how it relates to the watermark and to garbage collection: what each one keeps alive, and whether either must wait for the other.</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p>The watermark keeps undo logs alive in memory for readers. A checkpoint decides how much of the log recovery must read, and so how much of the log can be thrown away. After a crash, which readers still exist? And is the ATT the same set of transactions as <code>TxnMap</code>?</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The options</summary>
+          <div class="reveal-body"><p>The simplest checkpoint blocks: pause the transactions, flush the log and every dirty page, write a CHECKPOINT record, resume (Lecture #21, slide 35). BusTub's disabled <code>CheckpointManager</code> describes that one. A fuzzy checkpoint pauses nothing and forces no page: it writes CHECKPOINT-BEGIN, then a CHECKPOINT-END holding the ATT and DPT as of the BEGIN, and records the BEGIN's LSN in the MasterRecord once the END is written (Lecture #22, slides 30–31). Your <code>GarbageCollection</code> is stop-the-world too.</p></div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>A design answer</summary>
+          <div class="reveal-body">
+            <p>Take fuzzy checkpoints. The DPT comes from the buffer pool's frames with their recLSNs (the previous item). The ATT is a structure of its own, one entry per transaction without a TXN-END, with its status and lastLSN (Lecture #22, slide 27). It can't be <code>TxnMap</code>: <code>TxnMap</code> keeps finished transactions until garbage collection, and garbage collection may drop a transaction for reasons that have nothing to do with the log.</p>
+            <p>The watermark and the checkpoint guard different things, so neither waits for the other. Project 4's undo logs aren't persisted, and no reader survives a crash, so the watermark never limits which log records recovery needs. What limits it are Lecture #22's slide 33 starting points: redo starts at the smallest recLSN in the DPT, and undo goes back to the oldest record of any transaction still active. The log before the earlier of those two can be truncated, which is the "safe point" of Lecture #21's slide 34. A long-running reader that has written nothing therefore holds back garbage collection but not log truncation, provided you write a transaction's BEGIN record lazily, at its first change; a long-running writer holds back both. Garbage collection changes no page and writes no log record, so it needs nothing from the checkpoint. If you start with a blocking checkpoint instead, you could run garbage collection in the same pause, since both stop the world.</p>
+          </div>
+        </details>
+      </div>
+    </li>
+  </ul>
+
+  <p>The last decision is what a restart has to rebuild. ARIES rebuilds the page contents; your port also keeps state in memory that the pages depend on.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L22-aries-phases-p65.png" alt="Left, text: Start from last BEGIN-CHECKPOINT found via MasterRecord. Analysis: figure out which txns committed or failed since checkpoint. Redo: repeat all actions. Undo: reverse effects of failed txns. Right: a WAL drawn as a column of records with a downward TIME arrow and CRASH at the bottom. Three labels mark positions in the log, from top to bottom: Oldest log record of txn active at crash; Smallest recLSN in DPT after Analysis; Start of last checkpoint. Arrow A (1) runs down from the start of the last checkpoint to the crash, arrow R (2) runs down from the smallest recLSN to the crash, and arrow U (3) runs up from the crash to the oldest record of a txn active at the crash." loading="lazy">
+    <figcaption>Analysis starts at the last checkpoint, redo at the smallest recLSN in the DPT, and undo walks back to the oldest record of a transaction active at the crash. The slide's "BEGIN-CHECKPOINT" is the record called CHECKPOINT-BEGIN everywhere else (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/22-recovery.pdf#page=65">Lecture #22, slide 33</a>).</figcaption>
+  </figure>
+
+  <ul class="todo">
+    <li class="todo-item" data-todo-id="u11-recovery">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u11-recovery-cb">
+        <label for="u11-recovery-cb">List everything recovery must rebuild before the first new transaction begins, both on the pages and in the transaction manager's memory.</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p>Look at what <code>NewTransactionManager</code> sets: the last commit timestamp starts at 0, <code>RunningTxns</code> is <code>NewWatermark(0)</code>, and the next transaction ID starts again at <code>common.TxnStartID</code>. A new transaction's read timestamp is the last commit timestamp. What would it see of tuples stamped with commit timestamps up to, say, 500? And what would it make of a tuple on disk that still carries a loser's temporary timestamp?</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The options</summary>
+          <div class="reveal-body"><p>Split the state into what ARIES restores from the log (pages, through analysis, redo and undo), what recovery must recompute (the transaction manager's counters, any index you chose not to log), and what can start empty because nothing older than the restart can need it (undo logs, version links, <code>TxnMap</code>).</p></div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>A design answer</summary>
+          <div class="reveal-body">
+            <p>Pages: analysis from the MasterRecord's CHECKPOINT-BEGIN rebuilds the ATT and DPT; redo repeats history from the smallest recLSN, for every transaction and every CLR, skipping a record when its page isn't in the DPT, its LSN is below the page's recLSN, or it is at or below the on-disk pageLSN (Lecture #22, slides 34–39); undo rolls back the losers, newest record first, writing a CLR for each (slide 40). Undo is what removes every loser's temporary timestamps from disk. If one survived, a new transaction given the same ID would treat that tuple as its own write, because the IDs start over at <code>TxnStartID</code>.</p>
+            <p>Memory: set the last commit timestamp to the largest commit timestamp in the log's COMMIT records, which is why the COMMIT record carries it. Otherwise every committed tuple has a timestamp above the new read timestamps and, with no undo log behind it, is invisible. Start <code>TxnMap</code>, the version links and the watermark empty: the watermark becomes the restored last commit timestamp, and every base tuple is visible at it. Then rebuild any index you didn't log. Lecture #22's slides 43–44 cover crashes during recovery: a crash during analysis or redo just means running recovery again, and a crash during undo is handled by the CLRs already written.</p>
+          </div>
+        </details>
+      </div>
+    </li>
+  </ul>
+
+  <h2>A smaller design question: your node as a 2PC participant</h2>
+
+  <p>Suppose several instances of your Go port each hold a partition of the data, and a transaction that writes on three of them commits through two-phase commit. In phase one the coordinator asks every participant to prepare and collects their votes; in phase two it tells them all to commit, or all to abort.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L24-2pc-prepare-votes-p14.png" alt="An Application Server sends a Commit Request to Node 1, labelled Coordinator. Node 1 sends Phase1: Prepare to Nodes 2, 3 and 4, each labelled Participant, and each of them sends OK back to Node 1." loading="lazy">
+    <figcaption>Phase one of two-phase commit: every participant has voted OK, so the coordinator can start phase two and tell them to commit (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=14">Lecture #24, slide 11</a>).</figcaption>
+  </figure>
+
+  <p class="lecture-clip"><a href="https://www.youtube.com/watch?v=pQh5fka3FC0&amp;t=1583s">#24 Distributed Databases Pt. 2, "Recovery in 2PC" (26:23)</a>, <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=28">slides 14–16</a>: what each node logs, what it does with the log after a crash, and the two 2PC optimizations.</p>
+
+  <ul class="todo">
+    <li class="todo-item" data-todo-id="u11-2pc-prepare">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u11-2pc-prepare-cb">
+        <label for="u11-2pc-prepare-cb">Decide what your participant must have on disk before it votes OK, and what its recovery does with a transaction it finds prepared but undecided.</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p>An OK vote is a promise: if the coordinator later says commit, this node must be able to commit, even if it crashes in between. What does the node need on stable storage to keep that promise? And ARIES's analysis gives every transaction status R, C or U: which of these fits a transaction that voted OK and never heard the outcome?</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The options</summary>
+          <div class="reveal-body"><p>Lecture #24's slide 14: "Each node records the inbound/outbound messages and outcome of each phase in a non-volatile storage log." On recovery: "If local txn in prepared state, contact coordinator. If local txn not in prepared, abort it. If local txn was committing and node is the coordinator, send COMMIT message to nodes."</p></div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>A design answer</summary>
+          <div class="reveal-body"><p>On PREPARE, run <code>verifyTxn</code> if the transaction is SERIALIZABLE, append a PREPARE record, and flush the log through it before sending OK: the transaction's update records then precede it on disk, so redo can bring its changes back. A prepared transaction needs a fourth status in your recovery. Analysis must not make it a loser (status U), because only the coordinator knows its fate; recovery redoes its changes, leaves it in the ATT, and asks the coordinator. On COMMIT from the coordinator, the participant runs the rest of your commit path (stamp, COMMIT record, flush, TXN-END). Slide 15's rule covers the other side: a coordinator that hears nothing from a participant before its timeout treats it as an abort.</p></div>
+        </details>
+      </div>
+    </li>
+
+    <li class="todo-item" data-todo-id="u11-2pc-blocking">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u11-2pc-blocking-cb">
+        <label for="u11-2pc-blocking-cb">Work out what a prepared transaction does to other transactions on the same node while the coordinator is down, using Project 4's write-write conflict rule.</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p>A prepared transaction hasn't committed, so its tuples still carry its temporary timestamp. What does your Project 4 code do to another transaction that tries to write one of them?</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The options</summary>
+          <div class="reveal-body"><p>Lecture #24, slide 23: two-phase commit "Blocks if coordinator fails after the prepare message is sent, until coordinator recovers", while Paxos is "Non-blocking if a majority participants are alive". Slide 15 adds that participants must decide what to do after a timeout, and that "System is not available during this time."</p></div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>A design answer</summary>
+          <div class="reveal-body"><p>Every writer that reaches one of the prepared transaction's tuples finds an uncommitted change, becomes tainted and aborts, for as long as the coordinator is down. The transaction can't settle its fate alone: slide 14 sends a prepared transaction to the coordinator, and slide 23 says 2PC blocks until the coordinator recovers. Readers are unaffected: they don't see temporary timestamps and read the older version through the undo log. The prepared transaction also holds the watermark down, so garbage collection can't reclaim anything newer than its read timestamp, and it pins its log records against truncation. A participant that crashes while prepared has a further problem, because Project 4's undo logs live in memory: redo brings the transaction's tuples back with its temporary timestamp, but not the undo logs that let readers see the versions before it, so you have to log enough to rebuild them or make readers wait. Reserve its transaction ID too, since IDs start over at <code>TxnStartID</code>. Replacing 2PC with Paxos, where 2PC is the case F = 0 (Lecture #24 notes), removes the single coordinator as a point of blocking, as long as a majority stays alive.</p></div>
+        </details>
+      </div>
+    </li>
+  </ul>
+
+  <h2>Before you close the course</h2>
+
+  <ul class="todo">
+    <li class="todo-item" data-todo-id="u11-final-tests">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u11-final-tests-cb">
+        <label for="u11-final-tests-cb">Run every project's tests one last time, under the race detector and without the test cache, and run them more than once.</label>
+      </div>
+      <div class="todo-item-body">
+        <div class="checkpoint">
+          <span class="checkpoint-label">Checkpoint: Projects 1 to 4</span>
+          <p>From <code>go_db_internals/intro_to_db</code>:</p>
+<pre><code>go test -race -count=1 ./...</code></pre>
+          <p>Passing means every package prints <code>ok</code>, apart from <code>intro_to_db/cmd/btree_printer</code>, which has no test files: Project 1's buffer pool, Project 2's B+tree, Project 3's executors, optimizer rules and SQL logic tests, and all of Project 4, together with the extra stress tests that stand in for CMU's private autograder tests, with no data race reported. <code>-count=1</code> makes Go rerun everything instead of printing cached results. On the reference solution it takes about half a minute on a 4-core machine. Run it a few times, because a concurrent test can pass once by luck.</p>
+        </div>
+      </div>
+    </li>
+
+    <li class="todo-item" data-todo-id="u11-final-stretch">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u11-final-stretch-cb">
+        <label for="u11-final-stretch-cb">If you want more, run the stretch benchmarks and try to beat your own numbers.</label>
+      </div>
+      <div class="todo-item-body">
+        <p>Each project has an optional stretch lesson built on CMU's leaderboard:</p>
+        <ul>
+          <li><a href="./u2-09-p1-stretch-leaderboard.html">P1 Stretch: Leaderboard Benchmark</a>: <code>go test -bench . -run '^$' ./bufferpool/</code></li>
+          <li><a href="./u4-10-p2-stretch-leaderboard.html">P2 Stretch: Leaderboard Benchmark</a>: <code>go test -bench BPlusTree -run '^$' -benchtime=1x ./btree/</code></li>
+          <li><a href="./u6-10-p3-stretch-topn.html">P3 Stretch: TopN</a> and <a href="./u6-11-p3-stretch-leaderboard.html">P3 Stretch: Leaderboard Queries</a>: <code>go test -bench 'Leaderboard/^(q1-index|q1-window|q2|q3)$' -run '^$' -benchtime=1x ./sqllogictest/</code></li>
+          <li><a href="./u8-09-p4-stretch-tnet.html">P4 Stretch: T-NET Benchmark</a>: <code>go test -bench 'Terrier' -run '^$' -benchtime=1x ./txntest/ -args -terrier.duration=3s</code></li>
+        </ul>
+        <p>Each lesson explains what its numbers mean and which changes are fair. A change that speeds up a benchmark still has to pass the full test run above.</p>
+      </div>
+    </li>
+
+    <li class="todo-item" data-todo-id="u11-final-next">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u11-final-next-cb">
+        <label for="u11-final-next-cb">Choose where to go next from what the course itself points to.</label>
+      </div>
+      <div class="todo-item-body">
+        <ul>
+          <li>Lecture #22 ends with "You now know how to build a single-node DBMS" (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/22-recovery.pdf#page=101">slide 47</a>). The last lecture, #25, then points to CMU 15-721 in its Spring 2024 offering, at <a href="https://15721.courses.cs.cmu.edu/spring2024">15721.courses.cs.cmu.edu/spring2024</a>, and runs through some of that course's material at speed (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/25-potpourri.pdf#page=31">slide 19</a>).</li>
+          <li>That part of Lecture #25 covers optimizations for sequential scans, code specialization, SIMD vectorization and query code generation, with examples from real systems. Watch it from its <a href="https://www.youtube.com/watch?v=qiVUf9X6ItM&amp;t=2022s">"Advanced Scan Optimizations" chapter (33:42)</a>.</li>
+          <li>CMU's final exam guide sends students to the textbook, Database System Concepts (7th edition), chapters 15, 16, 18, 19, 20.4–20.7, 21, 22.9 and 23.1–23.4, and to the <a href="https://www.db-book.com/Practice-Exercises/index-solu.html">solutions of its practice exercises</a>, with the note that exam questions are similar to those exercises and to the homework.</li>
+          <li>If you build the design above, the HW6 log from Unit 9 makes a good first test case: replay it through your recovery and compare the result with CMU's official answers.</li>
+        </ul>
+      </div>
+    </li>
+  </ul>
+
+  <div class="ask-your-teacher">
+    Something unclear? For example, why an in-place update in Project 4 dirties only one page, why the watermark doesn't hold back log truncation, where the pageLSN should go in your page layouts, or why recovery has to restore the last commit timestamp before anything is visible. Ask your teacher (me), and bring your design notes.
+  </div>
+
+  <p class="cite">Primary sources: CMU 15-445/645 Fall 2025 <a href="https://15445.courses.cs.cmu.edu/fall2025/final-guide.html">final exam guide</a> and Lecture #25 <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/25-potpourri.pdf">slides</a> 4–19; Lecture #04 slides 33 and 37; Lecture #08 slide 63; Lecture #12 slide 36; Lecture #16 slide 34; Lecture #19 slides 10 and 25; Lecture #21 slides 23–26, 30–31 and 34–35; Lecture #22 slides 9–14, 18, 23, 27, 30–40, 43–44 and 47; Lecture #24 slides 11, 14–16 and 23 and <a href="https://15445.courses.cs.cmu.edu/fall2025/notes/24-distributed2.pdf">notes</a>; Homework <a href="https://15445.courses.cs.cmu.edu/fall2025/files/hw3-sols.pdf#page=12">#3 Q4(a)</a>, <a href="https://15445.courses.cs.cmu.edu/fall2025/files/hw4-sols.pdf#page=5">#4 Q1(g)iii</a> and <a href="https://15445.courses.cs.cmu.edu/fall2025/files/hw4-sols.pdf#page=9">Q3(b)iv</a>, <a href="https://15445.courses.cs.cmu.edu/fall2025/files/hw5-sols.pdf#page=10">#5 Q3(g)</a>, and <a href="https://15445.courses.cs.cmu.edu/fall2025/files/hw6-sols.pdf#page=6">#6 Q2(e)</a> and <a href="https://15445.courses.cs.cmu.edu/fall2025/files/hw6-sols.pdf#page=9">Q3(c)</a>, with CMU's official solutions; the <a href="https://15445.courses.cs.cmu.edu/fall2025/project4/">Project #4 writeup</a>; BusTub <code>src/include/recovery/log_manager.h</code>, <code>log_record.h</code>, <code>checkpoint_manager.h</code>, <code>src/include/storage/page/page.h</code> and <code>src/include/common/config.h</code> at commit d49b823; this course's <code>bufferpool/</code>, <code>storage/table/</code>, <code>storage/disk/</code>, <code>btree/</code>, <code>concurrency/</code> and <code>bustub/instance.go</code>.</p>
+
+  <div class="lesson-nav">
+    <a href="./u10-04-distributed-joins.html">← Distributed Joins and the Shuffle</a>
+    <a href="../index.html">Course contents</a>
+    <span>End of the course</span>
+  </div>
+</main>
+<script src="../assets/checklist.js"></script>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

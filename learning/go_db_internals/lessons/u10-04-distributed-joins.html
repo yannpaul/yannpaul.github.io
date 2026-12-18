@@ -1,0 +1,339 @@
+<!-- Mirrored to yannpaul.github.io/learning/go_db_internals/ by .github/workflows/publish-lessons.yml on every push to main. This file is the source of truth — edit here, not in the destination repo. -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unit 10 · Lesson 4 · Distributed Joins and the Shuffle</title>
+<link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body>
+<main>
+  <p class="eyebrow">Database Internals in Go · Unit 10 · Lesson 4</p>
+  <h1>Distributed Joins and the Shuffle</h1>
+  <p class="subtitle">Classify a distributed join by how its two tables are partitioned, pick the plan that moves the least data (local joins, a broadcast or a shuffle), estimate what each plan sends over the network, and place semi-joins, the shuffle phase and federated databases next to the hash joins you already know.</p>
+
+  <p class="lede">Lessons 2 and 3 were about transactions and their copies: short reads and writes that must commit everywhere or nowhere, on every replica. Lecture #24's second half turns to analytical queries, where most of the time goes into joins. A join compares tuples from two tables, so in a distributed DBMS the matching tuples have to end up on the same node. Once they are there, each node runs an ordinary single-node join, the hash join of Unit 5 that you built in Project 3. The rest of this lesson is about getting them there while sending as little as possible over the network.</p>
+
+  <div class="repeat-banner">Warm-up: retrieval from earlier lessons</div>
+
+  <div class="quiz" data-answer="b">
+    <p class="quiz-question">Unit 5, Lesson 4: in the partition phase of a Grace hash join, why may the probe phase join R's bucket i with S's bucket i only?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="Bucket sizes play no part in correctness. A bucket can be larger than memory and be partitioned again recursively.">Because every bucket holds the same number of tuples.</li>
+      <li data-option="b" data-explain="Lecture #12, slide 33: tuples that satisfy the join condition have the same join value, so the same hash function sends them to the same-numbered bucket. A shuffle join uses the same argument with nodes in place of buckets.">Both sides are hashed on the join key with the same function, so matching tuples land in buckets with the same number.</li>
+      <li data-option="c" data-explain="The partition phase writes buckets in whatever order the tuples arrive. Sorting is the sort-merge join's idea.">Because each bucket is sorted on the join key before it is written.</li>
+      <li data-option="d" data-explain="R and S are both partitioned in the Grace hash join, and they use the same hash function, not different ones.">Because R is hashed with h<sub>1</sub> and S with a different function h<sub>2</sub>.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="quiz-question">Unit 3, Lesson 6: a Bloom filter built over a set of keys answers "true" for key x. What does the DBMS know?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="A true answer can be a false positive: other keys may have set all of x's bits.">x is certainly in the set.</li>
+      <li data-option="b" data-explain="That is what a false answer means. A Bloom filter never gives a false negative.">x is certainly not in the set.</li>
+      <li data-option="c" data-explain="A plain Bloom filter can't delete keys, and nothing in a true answer is about deletion.">x was inserted at some point and may since have been deleted.</li>
+      <li data-option="d" data-explain="A true answer may be a false positive, so the DBMS still has to look in the real data. The semi-join in this lesson accepts that trade: a few extra rows travel, but no matching row is dropped.">x may be in the set; the DBMS must still check the real data.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="quiz-question">Unit 10, Lesson 1: what does "push the query to the data" mean in Lecture #23?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="Lecture #23, slide 16: send the query, or a portion of it, to the node that holds the data, and do as much filtering and processing as possible there before anything crosses the network. Every local join in this lesson works this way.">Send the query, or part of it, to the node holding the data, and filter and process there before sending anything.</li>
+      <li data-option="b" data-explain="That is the other approach, pulling the data to the query. Slide 16 says it is necessary when there is no compute available where the data files are.">Bring the data to the node that runs the query, because that node has the compute.</li>
+      <li data-option="c" data-explain="Slide 15 calls the two approaches not mutually exclusive, and neither one requires a single coordinator to do all the work.">Send every query to one coordinator, which reads all partitions itself.</li>
+      <li data-option="d" data-explain="Push and pull are about where the work happens, not about copying the database. Replication is a separate decision (Lesson 3).">Copy the whole database to every node before answering any query.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <h2>OLTP and OLAP</h2>
+
+  <p>Lecture #24 opens by splitting distributed workloads in two (slide 5):</p>
+  <ul>
+    <li><strong>OLTP</strong> (on-line transaction processing): short-lived read/write transactions with a small footprint, doing repetitive operations. Lessons 2 and 3 were about these.</li>
+    <li><strong>OLAP</strong> (on-line analytical processing): long-running, read-only queries with complex joins, often exploratory.</li>
+  </ul>
+  <p>The notes say that for analytical workloads, most of the time is spent computing joins and reading from disk, so joins are where optimizing pays off.</p>
+
+  <h2>Getting the matching tuples onto one node</h2>
+
+  <p>Slide 31 starts with the obvious plan: put both tables on a single node and join them there. The answer would be right, but the DBMS loses the parallelism of a distributed system, which the notes say defeats the purpose of making it distributed, and it pays for costly data transfer over the network. The efficiency of a distributed join depends on how the two tables are partitioned.</p>
+
+  <p>Slide 32 states the actual approach. To join R and S, the DBMS needs to get the proper tuples onto the same node. Once they are there, it runs the same join algorithms as on a single node, and the result must be the one a single-node system would produce. The notes add the guiding rule: always send the minimal amount of data needed to compute the join.</p>
+
+  <p>The lecture sorts the possibilities into four scenarios. All four use the same query, <code>SELECT * FROM R JOIN S ON R.id = S.id</code>, on two nodes.</p>
+
+  <h3>Scenario 1: one table is replicated</h3>
+
+  <p>A full copy of one table is replicated at every node (slide 33). Think of it as a small dimension table. The other table is partitioned, so each node joins its own part of it with its local copy of the replicated one, in parallel, and sends its result to a coordinating node, which combines them.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L24-join-replicated-table-p99.png" alt="Left, the text: The entire copy of one data set is replicated at every node, think of it as a small dimension table. Each node joins its local data in parallel and then sends their results to a coordinating node. Right, the query SELECT * FROM R JOIN S ON R.id = S.id. Below, two nodes. The first holds R{Id} for id 1-100, with a Partition Key arrow pointing at that range, and a full copy of S labelled Replicated. The second holds R{Id} for id 101-200 and another full copy of S. The nodes' results, P1: R join S and P2: R join S, combine into R join S." loading="lazy">
+    <figcaption>R is partitioned on id and S is replicated, so every R tuple finds all its matches on its own node. Nothing moves before the joins; only the results travel to the coordinator (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=99">Lecture #24, slide 33</a>).</figcaption>
+  </figure>
+
+  <h3>Scenario 2: both tables are partitioned on the join key</h3>
+
+  <p>R and S are both partitioned on <code>id</code>, with the same ranges on each node: id 1 to 100 on one and 101 to 200 on the other (slide 34). Every pair of matching tuples has the same <code>id</code>, so it is already on the same node. Each node joins its local data and sends the result to a coordinator node for coalescing. Again nothing moves before the joins.</p>
+
+  <h3>Scenario 3: broadcast join</h3>
+
+  <p>The tables are partitioned on different keys (slide 35). R is partitioned on <code>id</code>, but S on <code>val</code>, so an S tuple with a given <code>id</code> can sit on either node. If one of the tables is small, the DBMS <strong>broadcasts</strong> it: every node sends its fragment of S to every other node, so each one ends up with all of S. The notes point out that this takes the DBMS back to scenario 1. The result is called a <strong>broadcast join</strong>.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L24-broadcast-join-p108.png" alt="Left, the text: Both data sets are partitioned on different keys. If one of the data sets is small, then the DBMS broadcasts that data to all nodes. Right, the query. Below, two nodes. The first holds R{id} for id 1-100 and S{val} for val 1-50; the second holds R{id} for id 101-200 and S{val} for val 51-100. A full copy of S now sits on top of each node, and the results P1 and P2 combine into R join S." loading="lazy">
+    <figcaption>After the broadcast, a full copy of S sits on top of each node's own data, which is scenario 1 again. The cost of getting there grows with the size of S times the number of nodes, which is why only a small table is broadcast (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=108">Lecture #24, slide 35</a>).</figcaption>
+  </figure>
+
+  <h3>Scenario 4: shuffle join</h3>
+
+  <p>Neither table is partitioned on the join key (slide 36): R on <code>name</code> (A to M on one node, N to Z on the other) and S on <code>val</code>. The DBMS copies and re-partitions both tables on the fly across the nodes, on <code>id</code>, which recovers scenario 2. The re-partitioned copies are generally deleted when the query is done. The notes call this the worst case, and add that if there isn't enough disk space for the copies, a failure is unavoidable. This is a <strong>shuffle join</strong>.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L24-shuffle-join-p115.png" alt="Left, the text: Both data sets are not partitioned on the join key. The DBMS copies and re-partitions the data on the fly across nodes; the repartitioned data copy is generally deleted when the query is done. Right, the query. Below, two nodes. The first stores R{name} for names A-M and S{val} for val 1-50, and above them new copies R{id} and S{id} for id 1-100. The second stores R{name} for N-Z and S{val} for val 51-100, with new copies R{id} and S{id} for id 101-200. The results P1 and P2 combine into R join S." loading="lazy">
+    <figcaption>Each node keeps its original partitions and gains temporary copies of R and S partitioned on id, the layout of scenario 2. The joins then run on the copies (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=115">Lecture #24, slide 36</a>).</figcaption>
+  </figure>
+
+  <p>Read the four scenarios as a decision procedure. Is one table already everywhere, or are both already partitioned on the join key? Then join locally. Is one table small? Broadcast it. Otherwise shuffle both. Each step down moves more data.</p>
+
+  <p class="lecture-clip"><a href="https://www.youtube.com/watch?v=pQh5fka3FC0&amp;t=3400s">#24 Distributed Databases Pt. 2, "Distributed join overview" (56:40)</a>, <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=93">slides 31–36</a>: why moving whole tables is a bad plan, then the four scenarios, one chapter each (replicated, partitioned, broadcast and shuffle join).</p>
+
+  <h2>Each node runs the join you built</h2>
+
+  <p>Slide 32's "the same join algorithms" means the join on each node is not new. HW6 Question 3(a), below, says so directly: it assumes the DBMS executes a local hash join at each node. That is Unit 5, Lesson 4's hash join, and the <code>HashJoinExecutor</code> you wrote in Project 3 (Unit 6, Lesson 7): <code>Init</code> builds a hash table from the right child, and <code>Next</code> probes it with tuples from the left child. On a node of scenario 1, the children would be scans of the local R partition and the local copy of S. The executor wouldn't need to know that other nodes exist.</p>
+
+  <p>The shuffle join is the same idea one level up. A Grace hash join hashes both tables on the join key with one function into k buckets, so that bucket i of R only has to meet bucket i of S. A shuffle join hashes, or range-partitions, both tables on the join key into n nodes, so that node i's part of R only has to meet node i's part of S. The comparison is mine; the lecture makes its own link through the exchange operator, later in this lesson.</p>
+
+  <div class="idiom">
+    <span class="idiom-label">Your executor</span>
+    <p>BusTub runs every query on one node, and its executors pull from their children on the calling thread; there is no exchange operator and no network (Unit 5, Lesson 6). Nothing in this lesson is part of a project. If you sketched a shuffle in Go outside the codebase, it would be Unit 5, Lesson 6's repartition pattern: every producer goroutine holds one channel per destination, sends each tuple to <code>outs[hash(key) % n]</code>, and the receivers feed an ordinary hash join. The <code>% n</code> is the same as slide 40's <code>hash1(key) % n</code>.</p>
+  </div>
+
+  <h2>HW6 Question 3(a)</h2>
+
+  <p>The homework sets up two tables, <code>R(a, b, c)</code> and <code>S(a, d, e)</code>, where <code>S.a</code> is a foreign key referencing <code>R.a</code>. R has 100,000,000 tuples and S has 1,000,000, and tuples of both have the same size. The query is:</p>
+<pre><code>SELECT * FROM R JOIN S ON R.a = S.a
+WHERE R.b BETWEEN 1 AND 100;</code></pre>
+  <p>It runs on a distributed, shared-nothing DBMS with 10 nodes. Each node executes a local hash join, reading from the local disk is 10 times faster than retrieving data from another node over the network, and partitions are of equal size. The configuration:</p>
+  <ul>
+    <li>R is partitioned on <code>R.a</code>, and each partition fits in memory on a single node.</li>
+    <li>S is replicated at every node, and the whole table fits in memory on a single node.</li>
+  </ul>
+  <p>Before choosing a plan for each table, name the scenario. R is partitioned on the join key and S is everywhere, so this is scenario 1. Each node also applies <code>R.b BETWEEN 1 AND 100</code> to its own R partition before joining, which is pushing the query to the data from the warm-up.</p>
+
+  <p>The homework asks only for the best plan, but counting what each plan sends shows why. These counts are derived from the setup, not given by the homework. Each node holds 10,000,000 R tuples.</p>
+  <table>
+    <tr><th>Plan</th><th>Tuples sent between nodes</th></tr>
+    <tr><td>Leave R and leave S in place</td><td>0</td></tr>
+    <tr><td>Leave R, broadcast S</td><td>about 9,000,000 (one copy of S to 9 nodes that already have it)</td></tr>
+    <tr><td>Shuffle R on <code>R.b</code></td><td>about 90,000,000 (roughly 9 in 10 R tuples land on another node)</td></tr>
+    <tr><td>Broadcast R</td><td>900,000,000 (10,000,000 per node, to each of 9 other nodes)</td></tr>
+  </table>
+  <p>Every one of these plans still produces the right answer, because every node keeps all of S. They differ only in what they cost, at 10 times the price of a local read per tuple sent. Shuffling R on <code>R.a</code> is a special case: R is already partitioned on <code>R.a</code>, so it moves nothing if it reuses the same partitioning and about 90,000,000 tuples if it doesn't. It can't beat leaving R where it is.</p>
+
+  <h2>Semi-joins: send the keys first</h2>
+
+  <p>Even when data has to move, the DBMS can often move less of it. Before pulling data from another node, it can send a <strong>semi-join filter</strong> to reduce data movement (slide 37): perform a join on the bare minimum data needed, to avoid unnecessary transfers. The notes describe the filter as blocking rows that the query would discard anyway because of a predicate.</p>
+
+  <p>Slide 37's query joins a large <code>Fact</code> table on one node with a <code>Dim</code> table on another:</p>
+<pre><code>SELECT Fact.price, Dim.*
+  FROM Fact JOIN Dim
+    ON Fact.id = Dim.id
+ WHERE Dim.zip = 15213</code></pre>
+  <ol>
+    <li>Dim's node selects the rows with <code>zip = 15213</code> and keeps only their <code>id</code>s: Dim<sub>semi</sub> = Π<sub>id</sub>(σ<sub>zip=15213</sub>(Dim)). It sends this list of ids to Fact's node.</li>
+    <li>Fact's node joins Fact with Dim<sub>semi</sub>, which keeps only the Fact rows whose <code>id</code> is in the list, and sends those rows (Fact<sub>small</sub>) back.</li>
+    <li>Dim's node joins Fact<sub>small</sub> with its Dim rows and outputs <code>Fact.price</code> with all of Dim's columns, as the query asks.</li>
+  </ol>
+
+  <figure class="slide">
+    <img src="../assets/slides/L24-semi-join-p120.png" alt="Left, the text: Before pulling data from another node, send a semi-join filter to reduce data movement; perform a join on the bare minimum data needed to avoid unnecessary transfers; could use an approximate filter (Bloom Join). Right, the query SELECT Fact.price, Dim.* FROM Fact JOIN Dim ON Fact.id = Dim.id WHERE Dim.zip = 15213. Below, two databases. Dim's database on the right is labelled Dim semi = projection on id of selection zip = 15213 of Dim. Fact's database on the left holds Fact and a small Dim semi box, with the label F-small = Fact join Dim semi, and an arrow sends a box labelled Fact small up and out." loading="lazy">
+    <figcaption>Only Dim<sub>semi</sub>, a list of ids, crosses to Fact's node, and only Fact<sub>small</sub>, the Fact rows with a matching id, crosses back. The large Fact table never leaves its node (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=120">Lecture #24, slide 37</a>).</figcaption>
+  </figure>
+
+  <p>The slide's last frame writes the final step as Π<sub>price</sub>(Dim ⋈ Fact<sub>small</sub>). That projection keeps only <code>price</code>, but the query also selects <code>Dim.*</code>, so step 3 above keeps both.</p>
+
+  <p>The slide adds that the filter could be approximate: a <strong>Bloom join</strong> sends a Bloom filter of the ids instead of the ids themselves. That is the warm-up's Bloom filter, and the probe filter from Unit 5, Lesson 4 sent across the network instead of across a join operator. A false positive sends one Fact row that won't match, which the final join discards. A Bloom filter never gives a false negative, so no matching row is held back.</p>
+
+  <h2>The shuffle phase</h2>
+
+  <p>The scenarios assume that compute nodes talk to each other directly, which means the DBMS fixes ahead of time which nodes take part in a query (slide 38). Data skew breaks that plan: if the values are unevenly spread, some nodes get far more work than others. Slide 38's better approach is to adjust compute resources on the fly as the query executes.</p>
+
+  <p>A <strong>shuffle phase</strong> does that (slide 39). It redistributes intermediate data across nodes between query plan pipelines, and it can repartition or rebalance the data based on the characteristics it observes. Some DBMSs support standalone, fault-tolerant shuffle services. The slide's example is Spark, whose built-in in-memory shuffle can be replaced by a separate service.</p>
+
+  <figure class="slide">
+    <img src="../assets/slides/L24-shuffle-phase-p129.png" alt="Left, a box labelled Stage n holding four workers, each with a Consumer on its left and a Producer on its right. Red arrows labelled hash1(key) % n run from every producer to two Shuffle Nodes in the middle. A thick arrow points down from the shuffle nodes to a Shared-Disk box with two databases. Red arrows run from the shuffle nodes and the shared disk to three workers in a box labelled Stage n+1 on the right." loading="lazy">
+    <figcaption>Every stage-n producer sends each row to a shuffle node chosen by hash1(key) % n, the shuffle nodes spill to shared disk when memory runs out, and stage n+1 reads from them. Stage n has four workers and stage n+1 three, so the two stages need not use the same number of nodes (<a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=129">Lecture #24, slide 40</a>).</figcaption>
+  </figure>
+
+  <p>The notes make the connection to Unit 5 explicit: the shuffle operator is basically the repartition type of exchange operator, which takes streams partitioned one way and redistributes them another way. Unit 5, Lesson 6 met it inside a single parallel DBMS, next to gather and distribute. The notes add that a shuffle is useful beyond joins, to rebalance data based on observed characteristics and to adjust the capacity given to a part of the computation.</p>
+
+  <p>Slide 41 closes the lecture with three points: maintaining transactional consistency across nodes is hard; 2PC, Paxos and Raft are the most common protocols for keeping a distributed DBMS correct; and moving data during distributed joins is expensive.</p>
+
+  <p class="lecture-clip"><a href="https://www.youtube.com/watch?v=pQh5fka3FC0&amp;t=4157s">#24 Distributed Databases Pt. 2, "Semi-join optimization" (1:09:17)</a>, <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf#page=116">slides 37–40</a>: the semi-join example, then data skew and the shuffle phase in the chapters "Shuffle phase bottlenecks" (1:11:15) and "Query execution stages" (1:15:00).</p>
+
+  <h2>Federated databases</h2>
+
+  <p>Everything so far assumed that all nodes run the same DBMS software. Lecture #23's slide 42 points out that organizations often run many different DBMSs, and that a single interface for all their data would be convenient. A <strong>federated database</strong> is a distributed architecture that connects such disparate DBMSs into a single logical system, exposing one query interface that can access data at any location (slide 43). In slide 44's example, an application sends its queries to a middleware layer, which passes them through connectors to the back-end DBMSs (the slide shows MySQL, MongoDB and Redis among them) and handles the results. The notes say this is more popular in bigger companies.</p>
+
+  <p>Slide 43 also says that this is hard and that nobody does it well, for three reasons:</p>
+  <ul>
+    <li>the back-ends have different data models, query languages and limitations;</li>
+    <li>there is no easy way to optimize queries across them;</li>
+    <li>it involves a lot of data copying.</li>
+  </ul>
+  <p>The last two are the costs this lesson has been keeping down: a join between tables in two back-ends still has to bring the matching tuples together, and here no single optimizer plans how.</p>
+
+  <p class="lecture-clip"><a href="https://www.youtube.com/watch?v=IFLQBWY6dlE&amp;t=4484s">#23 Distributed Databases Pt. 1, "Distributed control" (1:14:44)</a>, <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf#page=86">slides 37–48</a>: the chapter starts with transaction coordinators (Lesson 2); federated databases are slides 42–44, followed by distributed 2PL and the conclusion.</p>
+
+  <h2>Work it out</h2>
+
+  <p>Decide each one and say why before opening the result.</p>
+
+  <ul class="todo">
+    <li class="todo-item" data-todo-id="u10l4-broadcast-s">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u10l4-broadcast-s-cb">
+        <label for="u10l4-broadcast-s-cb">In HW6 Q3(a), suppose the DBMS leaves R in place but broadcasts S anyway. Roughly how many tuples cross the network, and does the result change?</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p>What does a broadcast send, and what does each receiving node already hold?</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The method</summary>
+          <div class="reveal-body"><p>Count one copy of S, 1,000,000 tuples, arriving at each of the 9 nodes other than the sender.</p></div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>The result</summary>
+          <div class="reveal-body"><p>About 9,000,000 tuples, and the result doesn't change: every node already had all of S, so the broadcast only recreates what was there, at full cost. Broadcasting is how scenario 3 reaches scenario 1, and this configuration starts in scenario 1. The official solution for Q3(a)ii: "Table S is already replicated at each node, so the DBMS can just do the join on the local data at each partition."</p></div>
+        </details>
+      </div>
+    </li>
+    <li class="todo-item" data-todo-id="u10l4-semi-join">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u10l4-semi-join-cb">
+        <label for="u10l4-semi-join-cb">Suppose slide 37's Dim table has 1,000 rows, 20 of them with zip 15213, and Fact has 1,000,000 rows, of which 4,000 have an id among those 20. Without the semi-join, Fact is sent to Dim's node. How many rows cross the network with the semi-join, counting each id as one row?</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p>What crosses in each direction, and which rows does each step keep?</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The method</summary>
+          <div class="reveal-body"><p>Step 1 sends Dim<sub>semi</sub>, the ids of the Dim rows with zip 15213. Step 2 sends back Fact<sub>small</sub>, the Fact rows whose id is in that list.</p></div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>The result</summary>
+          <div class="reveal-body"><p>20 ids out and 4,000 Fact rows back: 4,020 instead of 1,000,000. The result is the same, because a Fact row whose id isn't in Dim<sub>semi</sub> would have been discarded by the <code>WHERE</code> clause anyway. With a Bloom filter instead of the exact list, a few non-matching Fact rows might also travel back as false positives, and the final join drops them.</p></div>
+        </details>
+      </div>
+    </li>
+    <li class="todo-item" data-todo-id="u10l4-federated">
+      <div class="todo-item-head">
+        <input type="checkbox" id="u10l4-federated-cb">
+        <label for="u10l4-federated-cb">A company wants one SQL interface over its MySQL, MongoDB and Redis systems, through a middleware layer. Which difficulties does Lecture #23 predict?</label>
+      </div>
+      <div class="todo-item-body">
+        <details class="reveal hint-1">
+          <summary>What to think about</summary>
+          <div class="reveal-body"><p>What do the three back-ends have in common, and what would a cross-system join need?</p></div>
+        </details>
+        <details class="reveal hint-2">
+          <summary>The method</summary>
+          <div class="reveal-body"><p>Go through slide 43's three bullets.</p></div>
+        </details>
+        <details class="reveal hint-3">
+          <summary>The result</summary>
+          <div class="reveal-body"><p>The three systems have different data models, query languages and limitations; there is no easy way to optimize a query across them; and answering it involves a lot of data copying. Slide 43's summary: this is hard, and nobody does it well.</p></div>
+        </details>
+      </div>
+    </li>
+  </ul>
+
+  <div class="callout"><!-- homework-box -->
+    <p class="callout-label">The homework behind these questions</p>
+    <p>The questions marked HW6 come from CMU's Homework #6: <a href="https://15445.courses.cs.cmu.edu/fall2025/files/hw6-clean.pdf#page=6">Question 3</a>, with the original figures. Work each one out on paper first, then click the option you got. The quiz tells you at once whether it matches CMU's official answer, and explains why. To compare your working step by step, open the official solutions for <a href="https://15445.courses.cs.cmu.edu/fall2025/files/hw6-sols.pdf#page=8">Question 3</a>.</p>
+  </div>
+
+  <h2>Check your understanding</h2>
+
+  <p>The first three questions use the HW6 Q3(a) setup above: 10 nodes, R partitioned on <code>R.a</code>, S replicated at every node, joined on <code>R.a = S.a</code>.</p>
+
+  <div class="quiz" data-answer="c">
+    <p class="quiz-question">HW6 Q3(a)i: what is the best join execution strategy for table R?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="R is already partitioned on R.a, the join key. A new shuffle on R.a moves nothing at best (the same partitioning) and about 90% of R at worst, so it can't beat leaving R in place.">Shuffle R on R.a to every node.</li>
+      <li data-option="b" data-explain="Each node would send its 10,000,000 R tuples to the 9 others, about 900,000,000 tuples in all. Slide 35 broadcasts only a small table.">Broadcast R to every node.</li>
+      <li data-option="c" data-explain="The official solution: &quot;Table R is partitioned on the join key, so there is no need to move it.&quot; With S on every node this is scenario 1 (slide 33): each node joins its local data in parallel and sends its results to a coordinating node.">Leave R as it exists on every node.</li>
+      <li data-option="d" data-explain="R.b is not the join key. The shuffle moves about 90% of R and gains nothing; the answer stays correct only because every node has all of S.">Shuffle R on R.b to every node.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="quiz-question">HW6 Q3(a)ii: given that choice for R, what is the best join execution strategy for table S?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="The official solution: &quot;Table S is already replicated at each node, so the DBMS can just do the join on the local data at each partition.&quot; Slide 33: the replicated table is like a small dimension table.">Leave S as it exists on every node.</li>
+      <li data-option="b" data-explain="Every node already holds every S tuple its R partition can match. Moving S can't create a match that isn't already local.">Shuffle S on S.a to every node.</li>
+      <li data-option="c" data-explain="Broadcasting is how scenario 3 reaches scenario 1, and S is already there. It would resend about 9,000,000 tuples for nothing.">Broadcast S to every node.</li>
+      <li data-option="d" data-explain="S.d is not the join key, and S is already on every node.">Shuffle S on S.d to every node.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="d">
+    <p class="quiz-question">In the same setup, if the DBMS broadcast R anyway, roughly how many R tuples would cross the network?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="10,000,000 is one node's partition, sent once. A broadcast sends every partition to every other node.">10,000,000</li>
+      <li data-option="b" data-explain="100,000,000 is R once. Each partition goes to 9 nodes, not 1.">100,000,000</li>
+      <li data-option="c" data-explain="0 is the cost of leaving R in place, the official answer to Q3(a)i.">0</li>
+      <li data-option="d" data-explain="Each of the 10 nodes sends its 10,000,000 tuples to the 9 others: 10 × 10,000,000 × 9 = 900,000,000, each 10 times as slow as a local read. Slide 35 broadcasts only a small table.">900,000,000</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="b">
+    <p class="quiz-question">R is partitioned on <code>name</code> and S on <code>val</code>; the query joins them on <code>R.id = S.id</code>, and neither table is small. What does Lecture #24 do?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="Slide 35 broadcasts a table only if it is small. Broadcasting two large tables sends each of them to every node.">It broadcasts both tables to every node, then joins locally.</li>
+      <li data-option="b" data-explain="Slide 36: the DBMS copies and re-partitions the data on the fly, which recovers scenario 2; the copies are generally deleted when the query is done. The notes call it the worst case.">It re-partitions both tables on id, joins locally, then deletes the copies.</li>
+      <li data-option="c" data-explain="A local join would miss every pair whose R and S tuples sit on different nodes, and the coordinator only combines results.">It joins locally on each node and lets the coordinator find the rest.</li>
+      <li data-option="d" data-explain="Slide 36: the re-partitioned copy is generally deleted when the query is done. The tables keep their original partitioning.">It permanently re-partitions both tables on id before joining.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="quiz" data-answer="a">
+    <p class="quiz-question">Lecture #24's notes say the shuffle operator is basically one of Unit 5's exchange operators. Which one?</p>
+    <ul class="quiz-options">
+      <li data-option="a" data-explain="Notes, section 4: the shuffle operator is basically the repartition type of exchange operator. Slide 39: it redistributes intermediate data across nodes between pipelines, and slide 40 routes rows by hash1(key) % n.">Repartition, which redistributes several input streams across several output streams.</li>
+      <li data-option="b" data-explain="Gather combines several streams into one (Lecture #14, slide 21). A shuffle has many outputs.">Gather, which combines several input streams into one output stream.</li>
+      <li data-option="c" data-explain="Distribute splits a single input stream. A shuffle starts from many producers (slide 40's stage n).">Distribute, which splits one input stream into several output streams.</li>
+      <li data-option="d" data-explain="The notes name an exchange type. A join runs after the shuffle, on the data it has redistributed.">None: the shuffle is a join algorithm rather than an exchange.</li>
+    </ul>
+    <p class="quiz-feedback"></p>
+  </div>
+
+  <div class="ask-your-teacher">
+    Something unclear? For example, why broadcasting suits only a small table, why a shuffle on the join key turns scenario 4 into scenario 2, or why the semi-join's final step must keep <code>Dim.*</code> even though the slide's projection drops it. Ask your teacher (me) before moving on.
+  </div>
+
+  <p class="cite">Primary sources: CMU 15-445/645 Fall 2025 Lecture #24 <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/24-distributed2.pdf">slides</a> 5 and 31–41 and <a href="https://15445.courses.cs.cmu.edu/fall2025/notes/24-distributed2.pdf">notes</a> (sections 1 and 4); Lecture #23 <a href="https://15445.courses.cs.cmu.edu/fall2025/slides/23-distributed1.pdf">slides</a> 15–16 and 42–44 and <a href="https://15445.courses.cs.cmu.edu/fall2025/notes/23-distributed1.pdf">notes</a> (section 6); Homework #6 Question 3(a), with the <a href="https://15445.courses.cs.cmu.edu/fall2025/files/hw6-sols.pdf">official solutions</a>; the Go port's <code>execution/hash_join_executor.go</code>.</p>
+
+  <div class="lesson-nav">
+    <a href="./u10-03-replication-cap.html">← Replication, CAP, and PACELC</a>
+    <a href="../index.html">Course contents</a>
+    <a href="./u11-01-capstone.html">Next: Capstone: Cumulative Review and a Design Question →</a>
+  </div>
+</main>
+<script src="../assets/checklist.js"></script>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>
